@@ -14,6 +14,7 @@ The preset is applied first, then `--set` on top. Both use dotted
 from __future__ import annotations
 
 import argparse
+import os
 from dataclasses import asdict, dataclass, field
 
 
@@ -79,7 +80,13 @@ class ExperimentConfig:
     train: TrainConfig = field(default_factory=TrainConfig)
 
     @classmethod
-    def from_cli(cls, argv: list[str] | None = None) -> "ExperimentConfig":
+    def from_cli(cls, argv: list[str] | None = None) -> tuple["ExperimentConfig", str | None]:
+        """-> (config, resume_checkpoint_path).
+
+        `resume` is returned alongside rather than folded into the config: it
+        names an action (continue this run), not a hyperparameter, so it
+        shouldn't be part of the run's hparam-logged description.
+        """
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--preset", default="densenet_small", choices=sorted(PRESETS))
         parser.add_argument(
@@ -88,6 +95,19 @@ class ExperimentConfig:
             default=[],
             metavar="section.field=value",
             help="override any config field, e.g. --set train.lr=1e-4 data.batch_size=8",
+        )
+        parser.add_argument(
+            "--resume",
+            default=None,
+            metavar="CKPT",
+            help="resume training from a checkpoint written by train.save_checkpoint "
+            "(e.g. checkpoints/<run_name>/last.pt)",
+        )
+        parser.add_argument(
+            "--append-job-id",
+            action="store_true",
+            help="append $SLURM_JOB_ID to train.run_name, so concurrent/requeued "
+            "jobs on the same preset don't share a checkpoint/log directory",
         )
         args = parser.parse_args(argv)
 
@@ -99,7 +119,14 @@ class ExperimentConfig:
             if not sep:
                 parser.error(f"--set expects section.field=value, got {pair!r}")
             config.override(key, value)
-        return config
+
+        if args.append_job_id:
+            job_id = os.environ.get("SLURM_JOB_ID")
+            if not job_id:
+                parser.error("--append-job-id was set but $SLURM_JOB_ID is not in the environment")
+            config.train.run_name = f"{config.train.run_name}_{job_id}"
+
+        return config, args.resume
 
     def override(self, dotted_key: str, value) -> None:
         """Set one field by "section.field" name, casting to the field's type."""
@@ -157,6 +184,7 @@ PRESETS: dict[str, dict] = {
     "densenet_small": {},  # the dataclass defaults
     "densenet_bttr": {
         "data.batch_size": 32,
+        "data.num_workers": 8,
         "model.growth_rate": 24,
         "model.encoder_layers": 16,
         "model.d_model": 256,

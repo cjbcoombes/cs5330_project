@@ -13,6 +13,7 @@ into a notebook:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -22,6 +23,32 @@ from hmer_latex.config import ExperimentConfig
 from hmer_latex.data.vocab import EOS, PAD, SOS, Vocab
 from hmer_latex.metrics import expression_metrics
 from hmer_latex.models.model import HMERModel
+
+
+def amp_dtype(device: torch.device) -> torch.dtype | None:
+    """Autocast dtype for `device`, or None for plain fp32.
+
+    bf16 needs tensor-core support that only exists from Ampere on (SM
+    8.0+) -- older cards like a V100 (Volta, SM 7.0) don't have it, and
+    `torch.cuda.is_bf16_supported()` is what actually knows that, rather
+    than guessing from the device name. Volta's tensor cores do accelerate
+    fp16, but fp16's narrow exponent range can underflow small gradients,
+    so fp16 training needs a GradScaler (see train.py) -- bf16 keeps fp32's
+    exponent range and needs no scaler. MPS's autocast support is patchy
+    and CPU gets no speedup from it, so neither opts in.
+    """
+    if device.type != "cuda":
+        return None
+    if torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
+
+
+def amp_ctx(device: torch.device):
+    dtype = amp_dtype(device)
+    if dtype is None:
+        return nullcontext()
+    return torch.autocast(device_type="cuda", dtype=dtype)
 
 
 def build_model(config: ExperimentConfig, vocab_size: int) -> HMERModel:
@@ -106,9 +133,10 @@ def evaluate(
     preds: list[list[str]] = []
     refs: list[list[str]] = []
     for images, img_pad_mask, _, tgt_out, _ in loader:
-        out = model.generate(
-            images.to(device), img_pad_mask.to(device), sos_id, eos_id
-        )
+        with amp_ctx(device):
+            out = model.generate(
+                images.to(device), img_pad_mask.to(device), sos_id, eos_id
+            )
         for row in out.cpu():
             ids = _tokens_up_to_eos(row.tolist(), eos_id, special)
             preds.append([vocab.itos[i] for i in ids])

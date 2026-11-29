@@ -33,11 +33,12 @@ from hmer_latex.config import ExperimentConfig
 from hmer_latex.data.loaders import (
     label_lengths,
     make_loader,
+    test_loader,
     train_loader,
     val_loader,
 )
 from hmer_latex.data.vocab import PAD, Vocab
-from hmer_latex.eval import build_model, evaluate, format_metrics, load_for_inference
+from hmer_latex.eval import amp_ctx, amp_dtype, build_model, evaluate, format_metrics, load_for_inference
 
 
 def pick_device(requested: str = "auto") -> torch.device:
@@ -68,9 +69,11 @@ def save_checkpoint(
     model: torch.nn.Module,
     opt: torch.optim.Optimizer,
     lr_sched: torch.optim.lr_scheduler.LRScheduler,
+    scaler: torch.amp.GradScaler,
     config: ExperimentConfig,
     epoch: int,
     best_exprate: float,
+    best_val_loss: float,
 ) -> None:
     """Write everything needed to either resume training or run inference.
 
@@ -78,6 +81,11 @@ def save_checkpoint(
     *construct* the model before load_state_dict will accept the weights;
     `vocab_path` because token id 47 means nothing on its own, and a
     rebuilt vocab reorders ids and silently produces fluent nonsense.
+    `best_val_loss` is the ExpRate tie-break (see `train`) -- it has to be
+    saved alongside `best_exprate`, or resuming restarts the tie-break at
+    +inf and a worse checkpoint can overwrite `best.pt` on a tie. `scaler`
+    carries the fp16 loss-scale factor (a no-op dict when disabled), so a
+    resumed run doesn't have to re-discover it by trial and error.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
@@ -85,8 +93,10 @@ def save_checkpoint(
             "model": model.state_dict(),
             "optimizer": opt.state_dict(),
             "scheduler": lr_sched.state_dict(),
+            "scaler": scaler.state_dict(),
             "epoch": epoch,
             "best_exprate": best_exprate,
+            "best_val_loss": best_val_loss,
             "config": asdict(config),
             "vocab_path": config.data.vocab_path,
         },
@@ -142,6 +152,7 @@ def train_one_epoch(
     loader: DataLoader,
     opt: torch.optim.Optimizer,
     lr_sched: torch.optim.lr_scheduler.LRScheduler,
+    scaler: torch.amp.GradScaler,
     ce_loss: torch.nn.Module,
     pad_id: int,
     device: torch.device,
@@ -154,6 +165,10 @@ def train_one_epoch(
     Both epoch figures are token-weighted rather than a mean of batch means:
     T varies per batch, so averaging batch losses over-weights batches of
     short formulas.
+
+    `scaler` is a no-op pass-through when constructed with `enabled=False`
+    (bf16/CPU/MPS, see `train`'s amp_dtype check) -- it's threaded through
+    unconditionally so this function doesn't need its own device branching.
     """
     model.train()
     loss_sum, correct, tokens = 0.0, 0, 0
@@ -165,11 +180,17 @@ def train_one_epoch(
         tgt_mask = tgt_mask.to(device)
 
         opt.zero_grad()
-        logits = model(imgs, img_mask, tgt_in, tgt_mask)
-        loss = ce_loss(logits.transpose(1, 2), tgt_out)
-        loss.backward()
+        with amp_ctx(device):
+            logits = model(imgs, img_mask, tgt_in, tgt_mask)
+            loss = ce_loss(logits.transpose(1, 2), tgt_out)
+        # fp16 grads can underflow before clipping/stepping, so they're
+        # unscaled back to true magnitude first; bf16/fp32 scaler.unscale_
+        # is a no-op since scaler.scale(loss) was already a no-op there.
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-        opt.step()
+        scaler.step(opt)
+        scaler.update()
         lr_sched.step()
 
         real = tgt_out != pad_id
@@ -208,9 +229,11 @@ def validation_loss(
         imgs, img_mask = imgs.to(device), img_mask.to(device)
         tgt_in, tgt_out = tgt_in.to(device), tgt_out.to(device)
         tgt_mask = tgt_mask.to(device)
-        logits = model(imgs, img_mask, tgt_in, tgt_mask)
+        with amp_ctx(device):
+            logits = model(imgs, img_mask, tgt_in, tgt_mask)
+            loss = ce_loss(logits.transpose(1, 2), tgt_out)
         n = int((tgt_out != pad_id).sum())
-        loss_sum += ce_loss(logits.transpose(1, 2), tgt_out).item() * n
+        loss_sum += loss.item() * n
         tokens += n
     return loss_sum / max(tokens, 1)
 
@@ -254,7 +277,7 @@ def score_best_checkpoint(
     return results
 
 
-def train(config: ExperimentConfig) -> None:
+def train(config: ExperimentConfig, resume_path: str | None = None) -> None:
     set_seed(config.train.seed)
     device = pick_device(config.train.device)
     print(f"Training on device: {device}")
@@ -266,7 +289,12 @@ def train(config: ExperimentConfig) -> None:
     train_dl = train_loader(config, vocab)
     val_dl = val_loader(config, vocab)
     exprate_dl = val_loader(config, vocab, limit=config.train.val_exprate_samples)
+    # Checked against all three splits so a too-long label fails now, not
+    # mid-epoch (train) or after the whole training budget is spent, during
+    # score_best_checkpoint's final test-split pass (val/test).
     check_label_lengths(train_dl, config.model.max_seq_len)
+    check_label_lengths(val_dl, config.model.max_seq_len)
+    check_label_lengths(test_loader(config, vocab), config.model.max_seq_len)
     print(
         f"Train '{config.data.train_dir}' {len(train_dl.dataset)} samples, "
         f"val '{config.data.val_dir}' {len(val_dl.dataset)} samples, "
@@ -289,20 +317,41 @@ def train(config: ExperimentConfig) -> None:
         opt, min(config.train.warmup_steps, total_steps - 1), total_steps
     )
     ce_loss = torch.nn.CrossEntropyLoss(ignore_index=pad_id)
+    # Only fp16 needs loss scaling (see amp_dtype's docstring); bf16/fp32
+    # construct a disabled scaler, which makes scale/unscale_/step/update
+    # no-ops so train_one_epoch doesn't need its own device branching.
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_dtype(device) == torch.float16)
 
     ckpt_dir = Path(config.train.checkpoint_dir) / config.train.run_name
     writer = SummaryWriter(log_dir=Path(config.train.log_dir) / config.train.run_name)
     writer.add_text("config", f"```\n{config}\n```")
     print(f"Logging to '{writer.log_dir}', checkpointing to '{ckpt_dir}'")
 
+    start_epoch = 0
     step = 0
     best_exprate = -1.0
     best_val_loss = float("inf")
     final_metrics: dict = {}
 
-    for epoch_i in range(num_epochs):
+    if resume_path is not None:
+        print(f"Resuming from '{resume_path}'")
+        blob = torch.load(resume_path, map_location=device, weights_only=False)
+        model.load_state_dict(blob["model"])
+        opt.load_state_dict(blob["optimizer"])
+        lr_sched.load_state_dict(blob["scheduler"])
+        scaler.load_state_dict(blob["scaler"])
+        start_epoch = blob["epoch"] + 1
+        best_exprate = blob["best_exprate"]
+        best_val_loss = blob["best_val_loss"]
+        step = start_epoch * len(train_dl)
+        print(
+            f"Resumed at epoch {start_epoch}/{num_epochs}, "
+            f"best_exprate={best_exprate:.4f}, best_val_loss={best_val_loss:.4f}"
+        )
+
+    for epoch_i in range(start_epoch, num_epochs):
         step, epoch_loss, epoch_acc = train_one_epoch(
-            model, train_dl, opt, lr_sched, ce_loss, pad_id, device, writer,
+            model, train_dl, opt, lr_sched, scaler, ce_loss, pad_id, device, writer,
             step, desc=f"epoch {epoch_i + 1}/{num_epochs}",
         )
         writer.add_scalar("train/loss_epoch", epoch_loss, epoch_i)
@@ -317,13 +366,24 @@ def train(config: ExperimentConfig) -> None:
             f"{format_metrics(val_metrics)}  lr={lr_sched.get_last_lr()[0]:.2e}"
         )
 
-        save_checkpoint(ckpt_dir / "last.pt", model, opt, lr_sched, config, epoch_i, best_exprate)
         # ExpRate first, val loss as the tie-break -- early on every epoch
         # ties at 0.0 ExpRate, and loss is the only thing distinguishing them.
+        # Resolved *before* saving last.pt, so last.pt (the resume point)
+        # always carries the true best-so-far rather than last epoch's.
         exprate = val_metrics["exprate"]
-        if exprate > best_exprate or (exprate == best_exprate and val_loss < best_val_loss):
+        is_best = exprate > best_exprate or (exprate == best_exprate and val_loss < best_val_loss)
+        if is_best:
             best_exprate, best_val_loss = exprate, val_loss
-            save_checkpoint(ckpt_dir / "best.pt", model, opt, lr_sched, config, epoch_i, best_exprate)
+
+        save_checkpoint(
+            ckpt_dir / "last.pt", model, opt, lr_sched, scaler, config, epoch_i,
+            best_exprate, best_val_loss,
+        )
+        if is_best:
+            save_checkpoint(
+                ckpt_dir / "best.pt", model, opt, lr_sched, scaler, config, epoch_i,
+                best_exprate, best_val_loss,
+            )
 
         final_metrics = {"val/exprate": exprate, "val/loss": val_loss}
 
@@ -334,7 +394,8 @@ def train(config: ExperimentConfig) -> None:
 
 
 def main() -> None:
-    train(ExperimentConfig.from_cli(sys.argv[1:]))
+    config, resume_path = ExperimentConfig.from_cli(sys.argv[1:])
+    train(config, resume_path)
 
 
 if __name__ == "__main__":
