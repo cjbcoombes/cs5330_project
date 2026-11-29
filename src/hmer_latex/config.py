@@ -195,4 +195,65 @@ PRESETS: dict[str, dict] = {
         "train.epochs": 200,
         "train.run_name": "densenet_bttr",
     },
+    # --- First real HPC run, staged in three steps. All three share
+    # densenet_bttr's architecture/dataloader settings (presets here don't
+    # compose, so it's duplicated rather than inherited) and differ only in
+    # split and duration, so a result from one predicts the others. ---
+    "bttr_tiny_sanity": {
+        # Step 1: a few epochs on the 64-sample overfit slice, at the real
+        # architecture size, to catch environment problems cheaply (AMP
+        # over/underflow, OOM, dataloader worker spawn, checkpoint paths)
+        # before committing a 2-hour block. Not meant to converge or to
+        # mean anything metric-wise.
+        "data.train_dir": "data/processed/crohme_tiny",
+        "data.augment": False,
+        "data.batch_size": 32,
+        "data.num_workers": 8,
+        "model.growth_rate": 24,
+        "model.encoder_layers": 16,
+        "model.d_model": 256,
+        "model.nhead": 8,
+        "model.num_decoder_layers": 3,
+        "model.dim_feedforward": 1024,
+        "model.dropout": 0.3,
+        "train.epochs": 3,
+        "train.val_exprate_samples": 32,
+        "train.run_name": "bttr_tiny_sanity",
+    },
+    "bttr_epoch_timing": {
+        # Step 2: exactly one epoch over the real training split, at the
+        # real batch size. Read its wall-clock off the epoch's log line (or
+        # the TensorBoard run) and use that to size bttr_run1's
+        # train.epochs for a ~2 hour training budget.
+        "data.batch_size": 32,
+        "data.num_workers": 8,
+        "model.growth_rate": 24,
+        "model.encoder_layers": 16,
+        "model.d_model": 256,
+        "model.nhead": 8,
+        "model.num_decoder_layers": 3,
+        "model.dim_feedforward": 1024,
+        "model.dropout": 0.3,
+        "train.epochs": 1,
+        "train.run_name": "bttr_epoch_timing",
+    },
+    "bttr_run1": {
+        # Step 3: the first real run. train.epochs=60 is a placeholder --
+        # recompute it from bttr_epoch_timing's measured epoch time for a
+        # ~2 hour *training* budget; the final val/test scoring pass after
+        # the last epoch is allowed to run past that, so it doesn't need to
+        # be budgeted in. Override once you know the number, e.g.:
+        #   --preset bttr_run1 --set train.epochs=85 train.run_name=bttr_run1_85ep
+        "data.batch_size": 32,
+        "data.num_workers": 8,
+        "model.growth_rate": 24,
+        "model.encoder_layers": 16,
+        "model.d_model": 256,
+        "model.nhead": 8,
+        "model.num_decoder_layers": 3,
+        "model.dim_feedforward": 1024,
+        "model.dropout": 0.3,
+        "train.epochs": 60,
+        "train.run_name": "bttr_run1",
+    },
 }
