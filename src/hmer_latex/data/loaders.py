@@ -13,6 +13,7 @@ from __future__ import annotations
 from functools import partial
 from pathlib import Path
 
+import torch
 from torch.utils.data import DataLoader, Subset
 
 from hmer_latex.config import ExperimentConfig
@@ -57,12 +58,21 @@ def make_loader(
         eos_id=vocab.stoi[EOS],
         size_multiple=config.data.size_multiple,
     )
+    # persistent_workers: without it, the whole worker pool is torn down and
+    # respawned every epoch (DataLoader.__iter__ is called once per epoch),
+    # which showed up as training getting slower epoch over epoch (CPU
+    # pegged, GPU idle) on the real GPU node -- confirmed by the slowdown
+    # disappearing at num_workers=0. Only valid when num_workers > 0.
+    # pin_memory speeds up the host->device copy; only worth the pinned
+    # host RAM when there's a CUDA device to copy to.
     return DataLoader(
         dataset,
         batch_size=config.data.batch_size,
         shuffle=shuffle,
         collate_fn=collate,
         num_workers=config.data.num_workers,
+        persistent_workers=config.data.num_workers > 0,
+        pin_memory=torch.cuda.is_available(),
     )
 
 

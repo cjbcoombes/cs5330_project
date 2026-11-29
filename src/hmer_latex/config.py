@@ -244,7 +244,16 @@ PRESETS: dict[str, dict] = {
         # the last epoch is allowed to run past that, so it doesn't need to
         # be budgeted in. Override once you know the number, e.g.:
         #   --preset bttr_run1 --set train.epochs=85 train.run_name=bttr_run1_85ep
-        "data.batch_size": 32,
+        #
+        # batch_size bumped to 256 after the H200 throughput check (flat
+        # time/batch vs. 128, GPU memory still <40%) -- lr and warmup_steps
+        # scaled to match, since both assume densenet_bttr's batch_size=32:
+        #   lr: sqrt(256/32) ~= 2.83x -> 3e-4 -> ~8.5e-4
+        #   warmup_steps: crohme_train has 12024 samples -> ~47 batches/epoch
+        #   at this batch size (was ~376 at 32), so 500 warmup steps would
+        #   eat over 10 epochs before the schedule ever reaches full lr.
+        #   Scaled down to keep ~the same ~1.3-epoch warmup.
+        "data.batch_size": 256,
         "data.num_workers": 8,
         "model.growth_rate": 24,
         "model.encoder_layers": 16,
@@ -253,6 +262,8 @@ PRESETS: dict[str, dict] = {
         "model.num_decoder_layers": 3,
         "model.dim_feedforward": 1024,
         "model.dropout": 0.3,
+        "train.lr": 8.5e-4,
+        "train.warmup_steps": 64,
         "train.epochs": 60,
         "train.run_name": "bttr_run1",
     },
