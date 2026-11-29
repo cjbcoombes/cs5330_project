@@ -15,7 +15,7 @@
 
 #SBATCH --job-name=bttr_run1
 #SBATCH --partition=gpu
-#SBATCH --gres=gpu:1
+#SBATCH --gres=gpu:h200:1
 #SBATCH --cpus-per-task=12
 #SBATCH --mem=16G
 #SBATCH --time=04:00:00
@@ -23,5 +23,5 @@
 
 cd "$(dirname "$0")/.."
 uv run python -m hmer_latex.train --preset bttr_run1 \
-    --set train.epochs=7 \
+    --set train.epochs=8 \
     --append-job-id
