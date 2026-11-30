@@ -26,7 +26,8 @@ class DataConfig:
     vocab_path: str = "data/processed/vocab.json"
 
     # collate_batch pads each batch up to a multiple of this. 32 satisfies
-    # both encoders (SimpleCNN downsamples by 32, DenseNet by 16), which is
+    # every encoder (SimpleCNN downsamples by 32, DenseNet by 16, the row
+    # encoders by 8), which is
     # what makes the feature-mask arithmetic in HMERModel exact.
     size_multiple: int = 32
 
@@ -37,14 +38,14 @@ class DataConfig:
 
 @dataclass
 class ModelConfig:
-    encoder: str = "densenet"  # "densenet" | "simple"
+    encoder: str = "densenet"  # "densenet" | "simple" | "row_lstm" | "row_transformer"
     d_model: int = 128
     nhead: int = 4
     num_decoder_layers: int = 3
     dim_feedforward: int = 512
     dropout: float = 0.2
 
-    # DenseNet encoder only.
+    # DenseNet encoder only (the row encoders have a fixed 512-channel CNN).
     growth_rate: int = 16
     encoder_layers: int = 8  # per dense block, of which there are 3
 
@@ -155,6 +156,16 @@ PRESETS: dict[str, dict] = {
         "train.run_name": "simple_mvp",
     },
     "densenet_small": {},  # the dataclass defaults
+    # Row-encoder ablation (Deng et al. 2017 CNN + a row sequence model). Same
+    # decoder as densenet_small, so only the encoder differs between runs.
+    "row_lstm_small": {
+        "model.encoder": "row_lstm",
+        "train.run_name": "row_lstm_small",
+    },
+    "row_transformer_small": {
+        "model.encoder": "row_transformer",
+        "train.run_name": "row_transformer_small",
+    },
     "densenet_bttr": {
         "data.batch_size": 32,
         "model.growth_rate": 24,

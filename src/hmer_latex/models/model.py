@@ -21,7 +21,12 @@ from torch import nn
 from torch.nn import functional as F
 
 from hmer_latex.models.decoder import TransformerDecoder, PositionalEncoding2D
-from hmer_latex.models.encoder import DenseNetEncoder, SimpleCNNEncoder
+from hmer_latex.models.encoder import (
+    DenseNetEncoder,
+    RowLSTMEncoder,
+    RowTransformerEncoder,
+    SimpleCNNEncoder,
+)
 
 
 class HMERModel(nn.Module):
@@ -48,8 +53,15 @@ class HMERModel(nn.Module):
                 num_layers=encoder_layers,
                 out_channels=d_model,
             )
+        elif encoder == "row_lstm":
+            self.encoder = RowLSTMEncoder(out_channels=d_model)
+        elif encoder == "row_transformer":
+            self.encoder = RowTransformerEncoder(out_channels=d_model, nhead=nhead)
         else:
-            raise ValueError(f"unknown encoder {encoder!r}; expected 'simple' or 'densenet'")
+            raise ValueError(
+                f"unknown encoder {encoder!r}; expected 'simple', 'densenet', "
+                f"'row_lstm' or 'row_transformer'"
+            )
 
         self.posenc2d = PositionalEncoding2D(d_model=d_model)
         self.decoder = TransformerDecoder(
