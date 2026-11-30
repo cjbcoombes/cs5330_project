@@ -15,8 +15,8 @@ import json
 import re
 from pathlib import Path
 
-PAD, SOS, EOS, UNK = "<pad>", "<sos>", "<eos>", "<unk>"
-SPECIAL_TOKENS = [PAD, SOS, EOS, UNK]
+PAD, SOS, EOS, UNK, SOS_R2L = "<pad>", "<sos>", "<eos>", "<unk>", "<sos_r2l>"
+SPECIAL_TOKENS = [PAD, SOS, EOS, UNK, SOS_R2L]
 
 # Order matters: multi-character control sequences must be tried before the
 # single-character fallback, or "\\frac" tokenizes as "\\" + "f" + "r" + ...

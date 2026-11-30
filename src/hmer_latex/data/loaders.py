@@ -23,7 +23,7 @@ from hmer_latex.data.datasets import (
     default_transform,
     train_transform,
 )
-from hmer_latex.data.vocab import EOS, PAD, SOS, Vocab
+from hmer_latex.data.vocab import EOS, PAD, SOS, SOS_R2L, Vocab
 
 
 def make_loader(
@@ -33,8 +33,10 @@ def make_loader(
     shuffle: bool = False,
     augment: bool = False,
     limit: int | None = None,
+    bidirectional: bool = False,
 ) -> DataLoader:
-    """One split -> a DataLoader of 5-tuples (see datasets.collate_batch).
+    """One split -> a DataLoader of 5-tuples, or 8-tuples if `bidirectional`
+    (see datasets.collate_batch).
 
     `limit` takes the first N samples, for the per-epoch ExpRate estimate:
     greedy-decoding the whole val split every epoch costs more than the
@@ -57,6 +59,7 @@ def make_loader(
         sos_id=vocab.stoi[SOS],
         eos_id=vocab.stoi[EOS],
         size_multiple=config.data.size_multiple,
+        sos_r2l_id=vocab.stoi[SOS_R2L] if bidirectional else None,
     )
     # persistent_workers: without it, the whole worker pool is torn down and
     # respawned every epoch (DataLoader.__iter__ is called once per epoch),
@@ -78,7 +81,12 @@ def make_loader(
 
 def train_loader(config: ExperimentConfig, vocab: Vocab) -> DataLoader:
     return make_loader(
-        config.data.train_dir, vocab, config, shuffle=True, augment=config.data.augment
+        config.data.train_dir,
+        vocab,
+        config,
+        shuffle=True,
+        augment=config.data.augment,
+        bidirectional=config.train.bidirectional,
     )
 
 

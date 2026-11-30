@@ -98,10 +98,10 @@ Any `section.field` works, so a run is fully described by its command line.
 ## Status
 
 **Runnable end to end.** Data pipeline, both encoders, transformer decoder,
-greedy decode, training loop with per-epoch validation, and ExpRate
-evaluation are implemented and tested. Still to come: BTTR-style
-bidirectional (L2R + R2L) training, beam search, coverage attention,
-attention visualization, and HME100K transfer.
+BTTR-style bidirectional (L2R + R2L) training, beam search with L2R/R2L
+fusion, training loop with per-epoch validation, and ExpRate evaluation are
+implemented and tested. Still to come: coverage attention, attention
+visualization, and HME100K transfer.
 
 Raw CROHME (2016 + 2023) and HME100K data is already downloaded and
 extracted under `data/raw/` (see `scripts/download_data.py` for sources).
@@ -186,9 +186,11 @@ works, before scaling up complexity.
 Once the MVP loop runs end to end, swap in the real pieces.
 12. ~~`models/encoder.py::DenseNetEncoder`: swap in for
     `SimpleCNNEncoder`.~~ Done -- `model.encoder` selects between them.
-13. ~~Bump decoder `nhead`/`num_layers`~~ (done, see presets); add
-    BTTR-style bidirectional (L2R/R2L) training.
-14. `models/model.py::generate`: beam search, L2R/R2L fusion.
+13. ~~Bump decoder `nhead`/`num_layers`~~ (done, see presets); ~~add
+    BTTR-style bidirectional (L2R/R2L) training.~~ Done -- opt in with
+    `--set train.bidirectional=true`, off by default.
+14. ~~`models/model.py::generate`: beam search, L2R/R2L fusion.~~ Done --
+    `beam_width` (1 == greedy) and `bidirectional` kwargs on `generate`.
 15. ~~Variable-size images: pad and mask rather than fit a fixed
     canvas.~~ Done -- `img_pad_mask` threaded through the encoder's
     downsampling into cross-attention.

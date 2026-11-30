@@ -87,7 +87,35 @@ class HMEDataset(Dataset):
         return image, token_ids
 
 
-def collate_batch(batch, pad_id: int, sos_id: int, eos_id: int, size_multiple: int = 32):
+def _fill_targets(
+    token_lists: list[list[int]], sos_id: int, eos_id: int, pad_id: int, max_len: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """token_lists -> (tgt_in, tgt_out), both (B, max_len), pad-filled.
+
+    tgt_in = [sos] + ids + pad..., tgt_out = ids + [eos] + pad.... Shared by
+    collate_batch's L2R and (optional) R2L passes so the convention can't
+    drift between the two directions.
+    """
+    tgt_in = torch.full((len(token_lists), max_len), pad_id, dtype=torch.long)
+    tgt_out = torch.full((len(token_lists), max_len), pad_id, dtype=torch.long)
+    for i, ids in enumerate(token_lists):
+        tgt_in[i, 0] = sos_id
+        if ids:
+            seq = torch.tensor(ids, dtype=torch.long)
+            tgt_in[i, 1 : len(ids) + 1] = seq
+            tgt_out[i, : len(ids)] = seq
+        tgt_out[i, len(ids)] = eos_id
+    return tgt_in, tgt_out
+
+
+def collate_batch(
+    batch,
+    pad_id: int,
+    sos_id: int,
+    eos_id: int,
+    size_multiple: int = 32,
+    sos_r2l_id: int | None = None,
+):
     """Stack a list of (image, token_ids) samples into padded batch tensors.
 
     Returns (images, img_pad_mask, tgt_in, tgt_out, tgt_pad_mask):
@@ -97,6 +125,14 @@ def collate_batch(batch, pad_id: int, sos_id: int, eos_id: int, size_multiple: i
         tgt_in        (B, T)        int64   [sos] + ids, pad-filled
         tgt_out       (B, T)        int64   ids + [eos], pad-filled
         tgt_pad_mask  (B, T)        bool    True where tgt_in is padding
+
+    If `sos_r2l_id` is given, three more tensors are appended --
+    `tgt_in_r2l, tgt_out_r2l, tgt_pad_mask_r2l` -- built the same way but
+    from each sample's token ids *reversed*, with `sos_r2l_id` in place of
+    `sos_id` (BTTR-style bidirectional training target). `eos_id` is shared
+    by both directions, since it's just a "stop" signal. Left `None` (the
+    default), behavior and return shape are unchanged, so existing
+    single-direction callers don't need to change.
 
     `tgt_in` and `tgt_out` are the same ids offset by one position -- that
     offset *is* teacher forcing. Position t of tgt_in is the input the
@@ -142,16 +178,25 @@ def collate_batch(batch, pad_id: int, sos_id: int, eos_id: int, size_multiple: i
         img_pad_mask[i, :h, :w] = False
 
     max_len = max(len(ids) for ids in token_lists) + 1
-    tgt_in = torch.full((len(token_lists), max_len), pad_id, dtype=torch.long)
-    tgt_out = torch.full((len(token_lists), max_len), pad_id, dtype=torch.long)
-    for i, ids in enumerate(token_lists):
-        tgt_in[i, 0] = sos_id
-        if ids:
-            seq = torch.tensor(ids, dtype=torch.long)
-            tgt_in[i, 1 : len(ids) + 1] = seq
-            tgt_out[i, : len(ids)] = seq
-        tgt_out[i, len(ids)] = eos_id
-
+    tgt_in, tgt_out = _fill_targets(token_lists, sos_id, eos_id, pad_id, max_len)
     tgt_pad_mask = tgt_in == pad_id
 
-    return image_batch, img_pad_mask, tgt_in, tgt_out, tgt_pad_mask
+    if sos_r2l_id is None:
+        return image_batch, img_pad_mask, tgt_in, tgt_out, tgt_pad_mask
+
+    reversed_lists = [list(reversed(ids)) for ids in token_lists]
+    tgt_in_r2l, tgt_out_r2l = _fill_targets(
+        reversed_lists, sos_r2l_id, eos_id, pad_id, max_len
+    )
+    tgt_pad_mask_r2l = tgt_in_r2l == pad_id
+
+    return (
+        image_batch,
+        img_pad_mask,
+        tgt_in,
+        tgt_out,
+        tgt_pad_mask,
+        tgt_in_r2l,
+        tgt_out_r2l,
+        tgt_pad_mask_r2l,
+    )

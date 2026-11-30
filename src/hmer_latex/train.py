@@ -159,6 +159,7 @@ def train_one_epoch(
     writer: SummaryWriter,
     step: int,
     desc: str,
+    bidirectional: bool = False,
 ) -> tuple[int, float, float]:
     """One pass over the training split -> (next step, epoch loss, token acc).
 
@@ -169,11 +170,59 @@ def train_one_epoch(
     `scaler` is a no-op pass-through when constructed with `enabled=False`
     (bf16/CPU/MPS, see `train`'s amp_dtype check) -- it's threaded through
     unconditionally so this function doesn't need its own device branching.
+
+    `bidirectional`: `loader` yields BTTR-style 8-tuples (see
+    data/datasets.py::collate_batch) and the L2R and R2L teacher-forced CE
+    losses are *averaged* into one scalar. Both directions' real
+    tokens count toward the epoch's token accuracy.
     """
     model.train()
     loss_sum, correct, tokens = 0.0, 0, 0
 
     bar = tqdm(loader, desc=desc, leave=False)
+    if bidirectional:
+        for imgs, img_mask, tgt_in, tgt_out, tgt_mask, tgt_in_r2l, tgt_out_r2l, tgt_mask_r2l in bar:
+            imgs, img_mask = imgs.to(device), img_mask.to(device)
+            tgt_in, tgt_out, tgt_mask = tgt_in.to(device), tgt_out.to(device), tgt_mask.to(device)
+            tgt_in_r2l = tgt_in_r2l.to(device)
+            tgt_out_r2l, tgt_mask_r2l = tgt_out_r2l.to(device), tgt_mask_r2l.to(device)
+
+            opt.zero_grad()
+            with amp_ctx(device):
+                logits_l2r, logits_r2l = model.forward_bidirectional(
+                    imgs, img_mask, tgt_in, tgt_mask, tgt_in_r2l, tgt_mask_r2l
+                )
+                loss = (
+                    ce_loss(logits_l2r.transpose(1, 2), tgt_out)
+                    + ce_loss(logits_r2l.transpose(1, 2), tgt_out_r2l)
+                ) / 2
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            scaler.step(opt)
+            scaler.update()
+            lr_sched.step()
+
+            real = tgt_out != pad_id
+            real_r2l = tgt_out_r2l != pad_id
+            n_tokens = int(real.sum()) + int(real_r2l.sum())
+            with torch.no_grad():
+                n_correct = int(((logits_l2r.argmax(-1) == tgt_out) & real).sum())
+                n_correct += int(((logits_r2l.argmax(-1) == tgt_out_r2l) & real_r2l).sum())
+
+            loss_sum += loss.item() * n_tokens
+            correct += n_correct
+            tokens += n_tokens
+
+            batch_acc = n_correct / max(n_tokens, 1)
+            writer.add_scalar("train/loss", loss.item(), step)
+            writer.add_scalar("train/token_acc", batch_acc, step)
+            writer.add_scalar("train/lr", lr_sched.get_last_lr()[0], step)
+            bar.set_postfix(loss=f"{loss.item():.4f}", acc=f"{batch_acc:.3f}")
+            step += 1
+
+        return step, loss_sum / max(tokens, 1), correct / max(tokens, 1)
+
     for imgs, img_mask, tgt_in, tgt_out, tgt_mask in bar:
         imgs, img_mask = imgs.to(device), img_mask.to(device)
         tgt_in, tgt_out = tgt_in.to(device), tgt_out.to(device)
@@ -262,13 +311,25 @@ def score_best_checkpoint(
 ) -> dict:
     """Reload the best checkpoint and score it on the *full* val and test
     splits. The per-epoch ExpRate is a subset estimate; these are the numbers
-    to report."""
+    to report.
+
+    Unlike the per-epoch ExpRate (always greedy/L2R, for a fast, comparable
+    per-epoch signal), this final pass uses the run's actual configured
+    `train.beam_width`/`train.bidirectional`.
+    """
     print(f"\nScoring '{checkpoint}' on the full val and test splits...")
     model, _, _ = load_for_inference(checkpoint, device)
 
     results: dict = {}
     for split, data_dir in (("val", config.data.val_dir), ("test", config.data.test_dir)):
-        metrics, _ = evaluate(model, make_loader(data_dir, vocab, config), vocab, device)
+        metrics, _ = evaluate(
+            model,
+            make_loader(data_dir, vocab, config),
+            vocab,
+            device,
+            beam_width=config.train.beam_width,
+            bidirectional=config.train.bidirectional,
+        )
         print(f"  {split:<5} {format_metrics(metrics)}")
         results[f"final_{split}/exprate"] = metrics["exprate"]
         results[f"final_{split}/exprate_leq1"] = metrics["exprate_leq1"]
@@ -353,6 +414,7 @@ def train(config: ExperimentConfig, resume_path: str | None = None) -> None:
         step, epoch_loss, epoch_acc = train_one_epoch(
             model, train_dl, opt, lr_sched, scaler, ce_loss, pad_id, device, writer,
             step, desc=f"epoch {epoch_i + 1}/{num_epochs}",
+            bidirectional=config.train.bidirectional,
         )
         writer.add_scalar("train/loss_epoch", epoch_loss, epoch_i)
         writer.add_scalar("train/token_acc_epoch", epoch_acc, epoch_i)

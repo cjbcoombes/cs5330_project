@@ -5,7 +5,7 @@ import torch
 from hmer_latex.data.datasets import collate_batch, default_transform, train_transform
 from hmer_latex.data.vocab import Vocab, tokenize_latex
 
-PAD, SOS, EOS = 0, 1, 2
+PAD, SOS, EOS, UNK, SOS_R2L = 0, 1, 2, 3, 4
 
 
 def make_batch(lengths, h=128, w=384):
@@ -103,6 +103,47 @@ def test_collate_rounds_up_to_the_encoder_stride():
     images, _, *_ = collate_batch(batch, PAD, SOS, EOS, size_multiple=32)
 
     assert images.shape == (1, 1, 64, 96)
+
+
+def test_collate_without_sos_r2l_id_returns_the_plain_5_tuple():
+    """sos_r2l_id=None (the default) must not change existing callers'
+    return shape -- eval.py and non-bidirectional loaders rely on this."""
+    out = collate_batch(make_batch([3, 5]), PAD, SOS, EOS)
+    assert len(out) == 5
+
+
+def test_collate_with_sos_r2l_id_returns_the_bidirectional_8_tuple():
+    out = collate_batch(make_batch([3, 5]), PAD, SOS, EOS, sos_r2l_id=SOS_R2L)
+    assert len(out) == 8
+    (
+        images, img_mask, tgt_in, tgt_out, tgt_mask,
+        tgt_in_r2l, tgt_out_r2l, tgt_mask_r2l,
+    ) = out
+    assert tgt_in_r2l.shape == tgt_in.shape
+    assert tgt_out_r2l.shape == tgt_out.shape
+    assert tgt_mask_r2l.dtype == torch.bool
+
+
+def test_r2l_targets_are_the_reversed_ids_with_their_own_sos():
+    ids = [4, 5, 6]
+    *_, tgt_in_r2l, tgt_out_r2l, _ = collate_batch(
+        [(torch.zeros(1, 4, 4), ids)], PAD, SOS, EOS, sos_r2l_id=SOS_R2L
+    )
+    assert tgt_in_r2l[0].tolist() == [SOS_R2L, 6, 5, 4]
+    assert tgt_out_r2l[0].tolist() == [6, 5, 4, EOS]
+
+
+def test_r2l_targets_pad_fill_matches_the_l2r_convention():
+    """Shorter-than-max sequences pad the same way on both directions."""
+    _, _, tgt_in, tgt_out, _, tgt_in_r2l, tgt_out_r2l, tgt_mask_r2l = collate_batch(
+        make_batch([2, 5]), PAD, SOS, EOS, sos_r2l_id=SOS_R2L
+    )
+    assert tgt_in_r2l[0].tolist() == [SOS_R2L, 5, 4, PAD, PAD, PAD]
+    assert tgt_out_r2l[0].tolist() == [5, 4, EOS, PAD, PAD, PAD]
+    assert torch.equal(tgt_mask_r2l, tgt_in_r2l == PAD)
+    # L2R targets are untouched by requesting the R2L ones too.
+    assert tgt_in[0].tolist() == [SOS, 4, 5, PAD, PAD, PAD]
+    assert tgt_out[0].tolist() == [4, 5, EOS, PAD, PAD, PAD]
 
 
 def test_train_transform_keeps_shape_and_polarity():

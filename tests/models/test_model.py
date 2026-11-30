@@ -44,6 +44,29 @@ def test_model_forward_shape():
     assert logits.shape == (2, 7, V)
 
 
+def test_forward_bidirectional_shapes_and_matches_single_direction_forward():
+    """forward_bidirectional encodes once and decodes both directions
+    through the same decoder weights -- each should match what a plain
+    forward() call gets for that direction's own target sequence.
+    """
+    model = mvp(nhead=1, num_decoder_layers=1).eval()
+    images = torch.randn(2, 1, IMG_H, IMG_W)
+    tgt_in = torch.randint(0, V, (2, 7))
+    tgt_in_r2l = torch.randint(0, V, (2, 7))
+
+    with torch.no_grad():
+        logits_l2r, logits_r2l = model.forward_bidirectional(
+            images, None, tgt_in, no_pad(tgt_in), tgt_in_r2l, no_pad(tgt_in_r2l)
+        )
+        expected_l2r = model(images, None, tgt_in, no_pad(tgt_in))
+        expected_r2l = model(images, None, tgt_in_r2l, no_pad(tgt_in_r2l))
+
+    assert logits_l2r.shape == (2, 7, V)
+    assert logits_r2l.shape == (2, 7, V)
+    torch.testing.assert_close(logits_l2r, expected_l2r)
+    torch.testing.assert_close(logits_r2l, expected_r2l)
+
+
 def test_model_encoder_grid_is_48_positions():
     """Pins the downsampling arithmetic the docs assume.
 
@@ -199,6 +222,138 @@ def test_model_generate_greedy_shape():
     assert out.ndim == 2 and out.shape[0] == 2
     assert 2 <= out.shape[1] <= 7
     assert (out[:, 0] == SOS).all()
+
+
+def test_generate_beam_width_1_matches_default_generate():
+    """beam_width=1 is the public generate() default; both paths go through
+    the same _beam_search, so they have to agree exactly."""
+    model = mvp(max_seq_len=6).eval()
+    images = torch.randn(2, 1, IMG_H, IMG_W)
+
+    default = model.generate(images, None, SOS, EOS)
+    explicit = model.generate(images, None, SOS, EOS, beam_width=1)
+
+    assert torch.equal(default, explicit)
+
+
+def test_generate_beam_width_3_shape():
+    model = mvp(max_seq_len=6).eval()
+
+    out = model.generate(torch.randn(2, 1, IMG_H, IMG_W), None, SOS, EOS, beam_width=3)
+
+    assert out.ndim == 2 and out.shape[0] == 2
+    assert 2 <= out.shape[1] <= 7
+    assert (out[:, 0] == SOS).all()
+
+
+class _ScriptedDecoder(torch.nn.Module):
+    """Stands in for TransformerDecoder with hand-picked logits, so a beam
+    search test can control exactly which continuation looks good at each
+    step instead of depending on a real (random) trained decoder.
+    """
+
+    def __init__(self, vocab_size, step1, step2_from_a, step2_from_b, a_id, b_id):
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.step1 = step1
+        self.step2_from_a = step2_from_a
+        self.step2_from_b = step2_from_b
+        self.a_id = a_id
+        self.b_id = b_id
+
+    def forward(self, memory, target_ids, target_ids_mask, memory_key_padding_mask=None):
+        N, T = target_ids.shape
+        logits = torch.zeros(N, T, self.vocab_size)
+        for n in range(N):
+            if T == 1:
+                logits[n, -1] = self.step1
+            else:
+                last = target_ids[n, 1].item()
+                logits[n, -1] = self.step2_from_a if last == self.a_id else self.step2_from_b
+        return logits
+
+
+def test_beam_width_greater_than_1_finds_a_higher_scoring_sequence_than_greedy():
+    """The classic beam-search textbook case: token A is the better choice
+    at step 1 in isolation, but leads to a mediocre step 2 (a near-uniform,
+    low-confidence eos); token B looks slightly worse at step 1 but leads to
+    a near-certain eos at step 2, for a higher *total* log-likelihood.
+    Greedy (beam_width=1) can't un-commit from A once it's picked; a wider
+    beam carries B alongside A and finds the better complete sequence.
+    """
+    A, B = 3, 4
+    decoder = _ScriptedDecoder(
+        vocab_size=5,
+        step1=torch.tensor([-10.0, -10.0, -10.0, 1.0, 0.9]),  # A edges out B
+        step2_from_a=torch.tensor([-0.1, -0.1, 0.0, -0.1, -0.1]),  # low-confidence eos
+        step2_from_b=torch.tensor([-10.0, -10.0, 5.0, -10.0, -10.0]),  # near-certain eos
+        a_id=A,
+        b_id=B,
+    )
+    model = mvp(max_seq_len=5).eval()
+    model.decoder = decoder
+    images = torch.randn(1, 1, IMG_H, IMG_W)
+
+    greedy = model.generate_beam(images, None, SOS, EOS, beam_width=1)
+    beamed = model.generate_beam(images, None, SOS, EOS, beam_width=2)
+
+    assert greedy[0, 1].item() == A
+    assert beamed[0, 1].item() == B
+
+
+class _DirectionalScriptedDecoder(torch.nn.Module):
+    """Behaves differently depending on which start token (sos_id vs.
+    sos_r2l_id) opened the sequence, so a bidirectional-fusion test can
+    make one direction obviously better than the other.
+    """
+
+    def __init__(self, vocab_size, step1_l2r, step1_r2l, step2, sos_id, sos_r2l_id):
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.step1_l2r = step1_l2r
+        self.step1_r2l = step1_r2l
+        self.step2 = step2
+        self.sos_id = sos_id
+        self.sos_r2l_id = sos_r2l_id
+
+    def forward(self, memory, target_ids, target_ids_mask, memory_key_padding_mask=None):
+        N, T = target_ids.shape
+        logits = torch.zeros(N, T, self.vocab_size)
+        for n in range(N):
+            if T == 1:
+                start = target_ids[n, 0].item()
+                logits[n, -1] = self.step1_l2r if start == self.sos_id else self.step1_r2l
+            else:
+                logits[n, -1] = self.step2
+        return logits
+
+
+def test_generate_bidirectional_fuses_in_the_higher_scoring_direction():
+    """L2R confidently predicts token C but R2L -- decoding from the other
+    end -- confidently predicts token D; both then confidently hit eos.
+    R2L's higher-confidence first step makes its overall log-likelihood
+    higher, so the fused output should carry D (the R2L hypothesis, after
+    being reversed back to normal reading order), not C.
+    """
+    PAD_, SOS_, EOS_, SOS_R2L_, C, D = 0, 1, 2, 3, 4, 5
+    decoder = _DirectionalScriptedDecoder(
+        vocab_size=6,
+        step1_l2r=torch.tensor([-10.0, -10.0, -10.0, -10.0, 0.1, -10.0]),  # weak C
+        step1_r2l=torch.tensor([-10.0, -10.0, -10.0, -10.0, -10.0, 5.0]),  # confident D
+        step2=torch.tensor([-10.0, -10.0, 5.0, -10.0, -10.0, -10.0]),  # confident eos either way
+        sos_id=SOS_,
+        sos_r2l_id=SOS_R2L_,
+    )
+    model = mvp(max_seq_len=5).eval()
+    model.decoder = decoder
+    images = torch.randn(1, 1, IMG_H, IMG_W)
+
+    out = model.generate(
+        images, None, SOS_, EOS_, bidirectional=True, sos_r2l_id=SOS_R2L_
+    )
+
+    assert out[0, 0].item() == SOS_
+    assert out[0, 1].item() == D
 
 
 # --- variable-size images: padding must not leak between batch members ---

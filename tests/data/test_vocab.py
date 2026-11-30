@@ -5,9 +5,12 @@ change to _TOKEN_RE breaks one of these, the vocab silently changes shape
 and every existing checkpoint becomes undecodable -- hence the tests.
 """
 
+import json
+from pathlib import Path
+
 import pytest
 
-from hmer_latex.data.vocab import Vocab, tokenize_latex
+from hmer_latex.data.vocab import EOS, PAD, SOS, SOS_R2L, UNK, Vocab, tokenize_latex
 
 
 @pytest.mark.parametrize(
@@ -80,3 +83,26 @@ def test_vocab_roundtrips_tokenized_labels():
     vocab = Vocab.build_from_labels(labels)
     for label in labels:
         assert vocab.decode(vocab.encode(label)) == label
+
+
+def test_sos_r2l_is_a_fixed_fifth_special_token():
+    """PAD=0, SOS=1, EOS=2, UNK=3 are hardcoded elsewhere (tests/models); the
+    BTTR right-to-left start token has to be appended after them, not
+    inserted, or every id downstream of it shifts."""
+    vocab = Vocab(["a", "b"])
+    assert [vocab.stoi[t] for t in (PAD, SOS, EOS, UNK, SOS_R2L)] == [0, 1, 2, 3, 4]
+
+
+def test_load_picks_up_sos_r2l_on_an_old_saved_vocab(tmp_path: Path):
+    """A vocab.json saved before SOS_R2L existed only lists the original
+    four specials; Vocab.load must still produce a usable SOS_R2L id rather
+    than erroring or silently omitting it."""
+    old_itos = [PAD, SOS, EOS, UNK, "a", "b"]
+    path = tmp_path / "vocab.json"
+    path.write_text(json.dumps(old_itos))
+
+    vocab = Vocab.load(path)
+
+    assert SOS_R2L in vocab.stoi
+    assert vocab.itos[:5] == [PAD, SOS, EOS, UNK, SOS_R2L]
+    assert vocab.itos[5:] == ["a", "b"]

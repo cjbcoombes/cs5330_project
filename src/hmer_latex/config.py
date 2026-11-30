@@ -72,6 +72,14 @@ class TrainConfig:
     # comparable across epochs and across runs.
     val_exprate_samples: int = 512
 
+    # BTTR-style bidirectional (L2R+R2L) training. Off by default -- opt in
+    # with --set train.bidirectional=true. Per-epoch ExpRate always decodes
+    # greedy/L2R regardless (cheap, comparable across epochs); beam_width
+    # and bidirectional fusion only apply to the final val/test scoring
+    # pass in train.py::score_best_checkpoint.
+    bidirectional: bool = False
+    beam_width: int = 1  # 1 == greedy
+
 
 @dataclass
 class ExperimentConfig:

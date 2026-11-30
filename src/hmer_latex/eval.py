@@ -20,7 +20,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from hmer_latex.config import ExperimentConfig
-from hmer_latex.data.vocab import EOS, PAD, SOS, Vocab
+from hmer_latex.data.vocab import EOS, PAD, SOS, SOS_R2L, Vocab
 from hmer_latex.metrics import expression_metrics
 from hmer_latex.models.model import HMERModel
 
@@ -113,8 +113,14 @@ def evaluate(
     loader: DataLoader,
     vocab: Vocab,
     device: torch.device,
+    beam_width: int = 1,
+    bidirectional: bool = False,
 ) -> tuple[dict, list[tuple[str, str]]]:
-    """Greedy-decode every batch in `loader` and score the predictions.
+    """Decode every batch in `loader` and score the predictions.
+
+    beam_width=1 (default) is plain greedy decoding, as before.
+    bidirectional=True additionally fuses an R2L decode per BTTR -- see
+    HMERModel.generate -- and needs `<sos_r2l>` in `vocab`.
 
     References come from `tgt_out`, i.e. the ids the model was trained to
     produce. Out-of-vocabulary tokens are therefore scored as the <unk> the
@@ -127,6 +133,7 @@ def evaluate(
     eyeballing.
     """
     pad_id, sos_id, eos_id = vocab.stoi[PAD], vocab.stoi[SOS], vocab.stoi[EOS]
+    sos_r2l_id = vocab.stoi[SOS_R2L] if bidirectional else None
     special = {pad_id, sos_id}
 
     model.eval()
@@ -135,7 +142,13 @@ def evaluate(
     for images, img_pad_mask, _, tgt_out, _ in loader:
         with amp_ctx(device):
             out = model.generate(
-                images.to(device), img_pad_mask.to(device), sos_id, eos_id
+                images.to(device),
+                img_pad_mask.to(device),
+                sos_id,
+                eos_id,
+                beam_width=beam_width,
+                bidirectional=bidirectional,
+                sos_r2l_id=sos_r2l_id,
             )
         for row in out.cpu():
             ids = _tokens_up_to_eos(row.tolist(), eos_id, special)

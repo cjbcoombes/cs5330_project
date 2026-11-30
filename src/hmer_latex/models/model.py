@@ -10,8 +10,12 @@ carried through the encoder's downsampling and handed to cross-attention --
 otherwise the decoder attends to blank padding, and a sample's output
 depends on what else happens to be in its batch.
 
-Still MVP-era: greedy decode, L2R only. BTTR-style bidirectional training
-and beam search are the next additions (README Roadmap, items 13-14).
+BTTR-style bidirectional (L2R+R2L) training lives in `forward_bidirectional`
+(used by train.py when `train.bidirectional` is set) -- `forward` itself
+stays single-direction. `generate` decodes via batched beam search
+(`beam_width=1` reduces exactly to the old greedy loop) and can optionally
+fuse an L2R and an R2L decode, picking whichever direction scores higher
+per sample (README Roadmap, items 13-14).
 """
 
 from __future__ import annotations
@@ -84,6 +88,22 @@ class HMERModel(nn.Module):
         # position i and mask position i refer to the same cell.
         return valid.flatten(1) == 0
 
+    def encode(
+        self, images: torch.Tensor, img_pad_mask: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """images -> (memory, memory_pad_mask) for the decoder's cross-attention.
+
+        Factored out of forward()/generate_beam() since both need exactly
+        this, and the image memory does not change as a generated sequence
+        grows -- re-running the CNN every decode step would be pure waste.
+        """
+        features = self.encoder(images)  # (B, C, H', W')
+        mem_pad_mask = (
+            None if img_pad_mask is None else self.memory_pad_mask(img_pad_mask, features)
+        )
+        memory = self.posenc2d(features).flatten(2).permute(0, 2, 1)  # (B, H'*W', C)
+        return memory, mem_pad_mask
+
     def forward(
         self,
         images: torch.Tensor,
@@ -98,14 +118,124 @@ class HMERModel(nn.Module):
         target_ids_mask: (B, T) bool, True on padded target positions
         -> logits: (B, T, vocab_size)
         """
-
-        features = self.encoder(images)  # (B, C, H', W')
-        mem_pad_mask = (
-            None if img_pad_mask is None else self.memory_pad_mask(img_pad_mask, features)
-        )
-        pos_features = self.posenc2d(features) # (B, C, H', W')
-        memory = pos_features.flatten(2).permute(0, 2, 1)  # (B, H'*W', C)
+        memory, mem_pad_mask = self.encode(images, img_pad_mask)
         return self.decoder(memory, target_ids, target_ids_mask, mem_pad_mask)
+
+    def forward_bidirectional(
+        self,
+        images: torch.Tensor,
+        img_pad_mask: torch.Tensor | None,
+        target_ids: torch.Tensor,
+        target_ids_mask: torch.Tensor,
+        target_ids_r2l: torch.Tensor,
+        target_ids_mask_r2l: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """BTTR-style bidirectional training step: one image encode, two
+        teacher-forced decoder passes through the *same* decoder weights --
+        one on the normal (L2R) target sequence, one on the reversed (R2L)
+        one. -> (logits_l2r, logits_r2l), each (B, T, vocab_size).
+        """
+        memory, mem_pad_mask = self.encode(images, img_pad_mask)
+        logits_l2r = self.decoder(memory, target_ids, target_ids_mask, mem_pad_mask)
+        logits_r2l = self.decoder(
+            memory, target_ids_r2l, target_ids_mask_r2l, mem_pad_mask
+        )
+        return logits_l2r, logits_r2l
+
+    def generate_beam(
+        self,
+        images: torch.Tensor,
+        img_pad_mask: torch.Tensor | None,
+        sos_id: int,
+        eos_id: int,
+        beam_width: int = 1,
+    ) -> torch.Tensor:
+        """Batched beam search decode (no teacher forcing), one direction.
+
+        beam_width=1 reduces to argmax-greedy decoding: with a single beam
+        there is never a competing candidate, so "the top-1 extension of
+        the top-1 beam" is just the argmax next token at every step, same
+        as the old hand-rolled greedy loop -- up to and including each
+        row's first eos_id. (Past that point the two differ cosmetically:
+        the old loop kept feeding a finished row's own argmax continuation,
+        this one forces further eos_id; downstream code (_tokens_up_to_eos)
+        truncates there anyway, so the difference is never observed.)
+
+        -> (B, T) ids, column 0 is sos_id. A finished beam is kept alive by
+        forcing its only legal continuation to be another eos_id (at zero
+        additional log-prob), so the tail past a row's first eos_id is a
+        run of eos_id -- the same shape _tokens_up_to_eos already expects.
+        """
+        seqs, _ = self._beam_search(images, img_pad_mask, sos_id, eos_id, beam_width)
+        return seqs
+
+    def _beam_search(
+        self,
+        images: torch.Tensor,
+        img_pad_mask: torch.Tensor | None,
+        sos_id: int,
+        eos_id: int,
+        beam_width: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """generate_beam's implementation, also returning each row's winning
+        cumulative log-likelihood (B,) -- needed by generate()'s L2R/R2L
+        fusion to compare hypotheses across directions.
+        """
+        B = images.shape[0]
+        V = self.decoder.vocab_size
+        device = images.device
+        K = beam_width
+
+        memory, mem_pad_mask = self.encode(images, img_pad_mask)
+        # Repeat each image's memory K times so beam k of image b lives at
+        # flat index b*K + k; the decoder then just sees an ordinary
+        # (B*K, ...) batch.
+        memory = memory.repeat_interleave(K, dim=0)
+        if mem_pad_mask is not None:
+            mem_pad_mask = mem_pad_mask.repeat_interleave(K, dim=0)
+
+        seqs = torch.full((B, K, 1), sos_id, dtype=torch.long, device=device)
+        # Beam 0 starts at score 0, the rest at -inf, so the first step
+        # doesn't pick K identical copies of the single best first token.
+        scores = torch.full((B, K), float("-inf"), device=device)
+        scores[:, 0] = 0.0
+        finished = torch.zeros((B, K), dtype=torch.bool, device=device)
+
+        for i in range(self.max_seq_len):
+            T = seqs.shape[-1]
+            flat_seqs = seqs.reshape(B * K, T)
+            flat_mask = torch.zeros((B * K, T), dtype=torch.bool, device=device)
+
+            logits = self.decoder(memory, flat_seqs, flat_mask, mem_pad_mask)
+            assert logits.shape == (B * K, T, V)
+            logprobs = torch.log_softmax(logits[:, -1, :], dim=-1).reshape(B, K, V)
+
+            # A finished beam's only allowed continuation is eos_id at zero
+            # cost, so it stays alive without branching or losing score.
+            if finished.any():
+                stay = torch.full((V,), float("-inf"), device=device)
+                stay[eos_id] = 0.0
+                logprobs = torch.where(finished.unsqueeze(-1), stay, logprobs)
+
+            candidates = (scores.unsqueeze(-1) + logprobs).reshape(B, K * V)
+            scores, flat_idx = candidates.topk(K, dim=1)
+            src_beam, token = flat_idx // V, flat_idx % V
+
+            seqs = torch.gather(
+                seqs, 1, src_beam.unsqueeze(-1).expand(B, K, T)
+            )
+            seqs = torch.cat([seqs, token.unsqueeze(-1)], dim=-1)
+            finished = torch.gather(finished, 1, src_beam) | (token == eos_id)
+
+            if finished.all():
+                break
+
+        best = scores.argmax(dim=1)
+        best_seqs = torch.gather(
+            seqs, 1, best.view(B, 1, 1).expand(B, 1, seqs.shape[-1])
+        ).squeeze(1)
+        best_scores = torch.gather(scores, 1, best.view(B, 1)).squeeze(1)
+        return best_seqs, best_scores
 
     def generate_greedy(
         self,
@@ -114,42 +244,9 @@ class HMERModel(nn.Module):
         sos_id: int,
         eos_id: int,
     ) -> torch.Tensor:
-        """Greedy decode at inference time (no teacher forcing).
-
-        MVP: greedy, L2R only. Add beam search / L2R+R2L fusion per BTTR
-        once the greedy loop works end to end.
-        """
-
-        B = images.shape[0]
-
-        # Encode once: the image memory does not change as the sequence grows,
-        # so re-running the CNN every step was pure waste.
-        features = self.encoder(images)  # (B, C, H', W')
-        mem_pad_mask = (
-            None if img_pad_mask is None else self.memory_pad_mask(img_pad_mask, features)
-        )
-        memory = self.posenc2d(features).flatten(2).permute(0, 2, 1)  # (B, H'*W', C)
-
-        targets = torch.full(
-            (B, 1), fill_value=sos_id, device=images.device
-        )
-
-        for i in range(self.max_seq_len):
-            targets_mask = torch.full(
-                targets.shape, fill_value=False, dtype=torch.bool, device=images.device
-            )
-
-            step = self.decoder(memory, targets, targets_mask, mem_pad_mask)
-            step = torch.argmax(step, dim=2)
-            assert step.shape == (B, i+1)
-            new_toks = step[:, -1].reshape((B, 1))
-
-            targets = torch.cat((targets, new_toks), dim=1)
-            done = (targets == eos_id).any(dim=1).all()
-            if done:
-                break
-
-        return targets
+        """Greedy decode -- kept as a thin alias for existing call sites.
+        Identical to generate_beam(..., beam_width=1); see its docstring."""
+        return self.generate_beam(images, img_pad_mask, sos_id, eos_id, beam_width=1)
 
     def generate(
         self,
@@ -157,12 +254,89 @@ class HMERModel(nn.Module):
         img_pad_mask: torch.Tensor | None,
         sos_id: int,
         eos_id: int,
+        *,
+        beam_width: int = 1,
+        bidirectional: bool = False,
+        sos_r2l_id: int | None = None,
     ) -> torch.Tensor:
-        """Greedy decode at inference time (no teacher forcing).
+        """Decode at inference time (no teacher forcing).
 
-        MVP: greedy, L2R only. Add beam search / L2R+R2L fusion per BTTR
-        once the greedy loop works end to end.
+        beam_width=1 (default) is greedy, matching the original MVP
+        behavior exactly. bidirectional=True additionally decodes R2L (from
+        sos_r2l_id) and, per sample, keeps whichever direction's hypothesis
+        has the higher length-normalized log-likelihood -- BTTR's L2R/R2L
+        fusion.
         """
-
         with torch.no_grad():
-            return self.generate_greedy(images, img_pad_mask, sos_id, eos_id)
+            if not bidirectional:
+                return self.generate_beam(images, img_pad_mask, sos_id, eos_id, beam_width)
+
+            if sos_r2l_id is None:
+                raise ValueError("bidirectional=True requires sos_r2l_id")
+
+            l2r_seqs, l2r_scores = self._beam_search(
+                images, img_pad_mask, sos_id, eos_id, beam_width
+            )
+            r2l_seqs, r2l_scores = self._beam_search(
+                images, img_pad_mask, sos_r2l_id, eos_id, beam_width
+            )
+            r2l_seqs = _reverse_hypothesis(r2l_seqs, sos_id, eos_id)
+
+            l2r_len = _length_to_eos(l2r_seqs, eos_id)
+            r2l_len = _length_to_eos(r2l_seqs, eos_id)
+            # Length-normalized, so a short confident hypothesis in one
+            # direction isn't unfairly penalized against a long one in the
+            # other -- raw cumulative log-probs aren't comparable across
+            # sequences of different length.
+            use_r2l = (r2l_scores / r2l_len) > (l2r_scores / l2r_len)
+
+            T = max(l2r_seqs.shape[1], r2l_seqs.shape[1])
+            l2r_seqs = _pad_with_eos(l2r_seqs, eos_id, T)
+            r2l_seqs = _pad_with_eos(r2l_seqs, eos_id, T)
+
+            return torch.where(use_r2l.unsqueeze(-1), r2l_seqs, l2r_seqs)
+
+
+def _length_to_eos(seqs: torch.Tensor, eos_id: int) -> torch.Tensor:
+    """Number of decode steps up to and including each row's first eos_id
+    (column 0 is sos, not counted as a step) -- the length to normalize a
+    beam's cumulative log-likelihood by before comparing across hypotheses
+    of different length (e.g. an L2R vs an R2L decode).
+    """
+    B, T = seqs.shape
+    is_eos = seqs[:, 1:] == eos_id
+    has_eos = is_eos.any(dim=1)
+    first_eos_step = torch.where(
+        has_eos,
+        is_eos.float().argmax(dim=1) + 1,
+        torch.full((B,), T - 1, device=seqs.device, dtype=torch.long),
+    )
+    return first_eos_step.clamp(min=1).float()
+
+
+def _reverse_hypothesis(seqs: torch.Tensor, sos_id: int, eos_id: int) -> torch.Tensor:
+    """An R2L beam's output (column 0 = sos_r2l_id, then the real tokens in
+    reverse order, then a run of eos_id) -> normal reading order (column 0
+    = sos_id), so it's directly comparable to -- and fuseable with -- an
+    L2R hypothesis.
+    """
+    B, T = seqs.shape
+    out = torch.full_like(seqs, eos_id)
+    out[:, 0] = sos_id
+    for b in range(B):
+        row = seqs[b]
+        eos_matches = (row == eos_id).nonzero(as_tuple=True)[0]
+        eos_pos = eos_matches[0].item() if len(eos_matches) else T
+        real = row[1:eos_pos].flip(0)
+        out[b, 1 : 1 + real.numel()] = real
+    return out
+
+
+def _pad_with_eos(seqs: torch.Tensor, eos_id: int, length: int) -> torch.Tensor:
+    """Right-pad (B, T) with eos_id out to (B, length) -- T <= length."""
+    if seqs.shape[1] >= length:
+        return seqs
+    pad = torch.full(
+        (seqs.shape[0], length - seqs.shape[1]), eos_id, dtype=seqs.dtype, device=seqs.device
+    )
+    return torch.cat([seqs, pad], dim=1)
