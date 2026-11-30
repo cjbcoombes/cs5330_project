@@ -13,14 +13,46 @@ dependencies = [
     "pillow>=13.0.0",
     "requests>=2.34.2",
     "tensorboard>=2.21.0",
-    "torch>=2.14.1",
-    "torchvision>=0.29.2",
+    # Pinned differently per platform -- see the comment below.
+    "torch==2.6.0; sys_platform == 'linux'",
+    "torch>=2.14.1; sys_platform == 'darwin'",
+    "torchvision==0.21.0; sys_platform == 'linux'",
+    "torchvision>=0.29.2; sys_platform == 'darwin'",
     "tqdm>=4.70.1",
 ]
 
 [build-system]
 requires = ["uv_build>=0.12.19,<0.13.0"]
 build-backend = "uv_build"
+
+# The HPC's V100 nodes run a driver (545.23.08) that only supports CUDA
+# runtimes up to 12.3, so the default PyPI Linux wheel -- which bundles
+# whatever CUDA version is current for that torch release (13.0 as of
+# torch 2.6) -- fails with "the NVIDIA driver on your system is too old".
+# `cu118` is the newest PyTorch CUDA build whose wheels go up to torch
+# 2.6.0 while still staying under the driver's 12.3 ceiling (`cu121` tops
+# out at torch 2.5.1). Pinned to an exact version, not a floor, so Linux
+# doesn't silently drift forward onto a torch release the driver can't run.
+#
+# macOS gets a *different, newer* torch rather than matching that pin: torch
+# 2.6.0's MPS backend crashes (`MPSGraph.mm ... Placeholder shape mismatches
+# ... dimIdx = 2`) on HMERModel.generate's growing-length decode loop --
+# confirmed by downgrading locally and reproducing it; torch>=2.14.1 (the
+# version this was developed against) does not have the bug. Since macOS has
+# no CUDA constraint forcing it onto an old build, there's no reason to drag
+# it down to Linux's pin -- the two platforms are allowed to disagree here.
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu118", marker = "sys_platform == 'linux'" },
+]
+torchvision = [
+    { index = "pytorch-cu118", marker = "sys_platform == 'linux'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu118"
+url = "https://download.pytorch.org/whl/cu118"
+explicit = true
 
 [dependency-groups]
 dev = [

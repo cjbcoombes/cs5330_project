@@ -120,7 +120,16 @@ class HMERModel(nn.Module):
         once the greedy loop works end to end.
         """
 
-        B, _, H, W = images.shape
+        B = images.shape[0]
+
+        # Encode once: the image memory does not change as the sequence grows,
+        # so re-running the CNN every step was pure waste.
+        features = self.encoder(images)  # (B, C, H', W')
+        mem_pad_mask = (
+            None if img_pad_mask is None else self.memory_pad_mask(img_pad_mask, features)
+        )
+        memory = self.posenc2d(features).flatten(2).permute(0, 2, 1)  # (B, H'*W', C)
+
         targets = torch.full(
             (B, 1), fill_value=sos_id, device=images.device
         )
@@ -130,7 +139,7 @@ class HMERModel(nn.Module):
                 targets.shape, fill_value=False, dtype=torch.bool, device=images.device
             )
 
-            step = self.forward(images, img_pad_mask, targets, targets_mask)
+            step = self.decoder(memory, targets, targets_mask, mem_pad_mask)
             step = torch.argmax(step, dim=2)
             assert step.shape == (B, i+1)
             new_toks = step[:, -1].reshape((B, 1))

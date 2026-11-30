@@ -14,6 +14,7 @@ The preset is applied first, then `--set` on top. Both use dotted
 from __future__ import annotations
 
 import argparse
+import os
 from dataclasses import asdict, dataclass, field
 
 
@@ -79,7 +80,13 @@ class ExperimentConfig:
     train: TrainConfig = field(default_factory=TrainConfig)
 
     @classmethod
-    def from_cli(cls, argv: list[str] | None = None) -> "ExperimentConfig":
+    def from_cli(cls, argv: list[str] | None = None) -> tuple["ExperimentConfig", str | None]:
+        """-> (config, resume_checkpoint_path).
+
+        `resume` is returned alongside rather than folded into the config: it
+        names an action (continue this run), not a hyperparameter, so it
+        shouldn't be part of the run's hparam-logged description.
+        """
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--preset", default="densenet_small", choices=sorted(PRESETS))
         parser.add_argument(
@@ -88,6 +95,19 @@ class ExperimentConfig:
             default=[],
             metavar="section.field=value",
             help="override any config field, e.g. --set train.lr=1e-4 data.batch_size=8",
+        )
+        parser.add_argument(
+            "--resume",
+            default=None,
+            metavar="CKPT",
+            help="resume training from a checkpoint written by train.save_checkpoint "
+            "(e.g. checkpoints/<run_name>/last.pt)",
+        )
+        parser.add_argument(
+            "--append-job-id",
+            action="store_true",
+            help="append $SLURM_JOB_ID to train.run_name, so concurrent/requeued "
+            "jobs on the same preset don't share a checkpoint/log directory",
         )
         args = parser.parse_args(argv)
 
@@ -99,7 +119,14 @@ class ExperimentConfig:
             if not sep:
                 parser.error(f"--set expects section.field=value, got {pair!r}")
             config.override(key, value)
-        return config
+
+        if args.append_job_id:
+            job_id = os.environ.get("SLURM_JOB_ID")
+            if not job_id:
+                parser.error("--append-job-id was set but $SLURM_JOB_ID is not in the environment")
+            config.train.run_name = f"{config.train.run_name}_{job_id}"
+
+        return config, args.resume
 
     def override(self, dotted_key: str, value) -> None:
         """Set one field by "section.field" name, casting to the field's type."""
@@ -157,6 +184,7 @@ PRESETS: dict[str, dict] = {
     "densenet_small": {},  # the dataclass defaults
     "densenet_bttr": {
         "data.batch_size": 32,
+        "data.num_workers": 8,
         "model.growth_rate": 24,
         "model.encoder_layers": 16,
         "model.d_model": 256,
@@ -166,5 +194,77 @@ PRESETS: dict[str, dict] = {
         "model.dropout": 0.3,
         "train.epochs": 200,
         "train.run_name": "densenet_bttr",
+    },
+    # --- First real HPC run, staged in three steps. All three share
+    # densenet_bttr's architecture/dataloader settings (presets here don't
+    # compose, so it's duplicated rather than inherited) and differ only in
+    # split and duration, so a result from one predicts the others. ---
+    "bttr_tiny_sanity": {
+        # Step 1: a few epochs on the 64-sample overfit slice, at the real
+        # architecture size, to catch environment problems cheaply (AMP
+        # over/underflow, OOM, dataloader worker spawn, checkpoint paths)
+        # before committing a 2-hour block. Not meant to converge or to
+        # mean anything metric-wise.
+        "data.train_dir": "data/processed/crohme_tiny",
+        "data.augment": False,
+        "data.batch_size": 32,
+        "data.num_workers": 8,
+        "model.growth_rate": 24,
+        "model.encoder_layers": 16,
+        "model.d_model": 256,
+        "model.nhead": 8,
+        "model.num_decoder_layers": 3,
+        "model.dim_feedforward": 1024,
+        "model.dropout": 0.3,
+        "train.epochs": 3,
+        "train.val_exprate_samples": 32,
+        "train.run_name": "bttr_tiny_sanity",
+    },
+    "bttr_epoch_timing": {
+        # Step 2: exactly one epoch over the real training split, at the
+        # real batch size. Read its wall-clock off the epoch's log line (or
+        # the TensorBoard run) and use that to size bttr_run1's
+        # train.epochs for a ~2 hour training budget.
+        "data.batch_size": 32,
+        "data.num_workers": 8,
+        "model.growth_rate": 24,
+        "model.encoder_layers": 16,
+        "model.d_model": 256,
+        "model.nhead": 8,
+        "model.num_decoder_layers": 3,
+        "model.dim_feedforward": 1024,
+        "model.dropout": 0.3,
+        "train.epochs": 1,
+        "train.run_name": "bttr_epoch_timing",
+    },
+    "bttr_run1": {
+        # Step 3: the first real run. train.epochs=60 is a placeholder --
+        # recompute it from bttr_epoch_timing's measured epoch time for a
+        # ~2 hour *training* budget; the final val/test scoring pass after
+        # the last epoch is allowed to run past that, so it doesn't need to
+        # be budgeted in. Override once you know the number, e.g.:
+        #   --preset bttr_run1 --set train.epochs=85 train.run_name=bttr_run1_85ep
+        #
+        # batch_size bumped to 256 after the H200 throughput check (flat
+        # time/batch vs. 128, GPU memory still <40%) -- lr and warmup_steps
+        # scaled to match, since both assume densenet_bttr's batch_size=32:
+        #   lr: sqrt(256/32) ~= 2.83x -> 3e-4 -> ~8.5e-4
+        #   warmup_steps: crohme_train has 12024 samples -> ~47 batches/epoch
+        #   at this batch size (was ~376 at 32), so 500 warmup steps would
+        #   eat over 10 epochs before the schedule ever reaches full lr.
+        #   Scaled down to keep ~the same ~1.3-epoch warmup.
+        "data.batch_size": 256,
+        "data.num_workers": 8,
+        "model.growth_rate": 24,
+        "model.encoder_layers": 16,
+        "model.d_model": 256,
+        "model.nhead": 8,
+        "model.num_decoder_layers": 3,
+        "model.dim_feedforward": 1024,
+        "model.dropout": 0.3,
+        "train.lr": 8.5e-4,
+        "train.warmup_steps": 64,
+        "train.epochs": 60,
+        "train.run_name": "bttr_run1",
     },
 }
