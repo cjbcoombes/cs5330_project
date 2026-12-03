@@ -8,6 +8,8 @@ not exist in CI).
 
 from __future__ import annotations
 
+import base64
+import io
 from dataclasses import asdict
 
 import numpy as np
@@ -156,6 +158,53 @@ def test_infer_happy_path_returns_well_formed_diff(tmp_path):
         assert len(entry) == 3
         op, pred_idx, ref_idx = entry
         assert op in {"equal", "sub", "ins", "del"}
+
+
+def test_infer_includes_attention_and_image_fields(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    res = client.post(
+        "/api/infer",
+        json={"checkpoint_id": "good_run", "sample_id": "img_0.png"},
+    )
+    body = res.get_json()
+
+    assert res.status_code == 200
+    num_tokens = len(body["tokens"])
+
+    # grid / stride / image_size
+    assert isinstance(body["grid"], list) and len(body["grid"]) == 2
+    assert isinstance(body["stride"], int)
+    assert isinstance(body["image_size"], list) and len(body["image_size"]) == 2
+
+    # layers / heads
+    assert body["layers"] == 1  # _tiny_config: num_decoder_layers = 1
+    assert body["heads"] == 1  # _tiny_config: nhead = 1
+
+    # preprocessed_image: a data URL
+    assert isinstance(body["preprocessed_image"], str)
+    assert body["preprocessed_image"].startswith("data:image/png;base64,")
+    encoded = body["preprocessed_image"].split(",", 1)[1]
+    png_bytes = base64.b64decode(encoded)
+    img = Image.open(io.BytesIO(png_bytes))
+    assert img.size == (body["image_size"][1], body["image_size"][0])  # PIL is (W, H)
+
+    # cross_attn: one (H', W') grid per predicted token.
+    h_grid, w_grid = body["grid"]
+    assert len(body["cross_attn"]) == num_tokens
+    for cell in body["cross_attn"]:
+        assert len(cell) == h_grid
+        for row in cell:
+            assert len(row) == w_grid
+
+    # self_attn: position i's row covers full-sequence positions 0..i
+    # inclusive (length i + 1) -- see app.py's documented offset
+    # convention (self_attn[i] is the same decoder position as
+    # cross_attn[i]/topk[i]: the position that produced pred_tokens[i]).
+    assert len(body["self_attn"]) == num_tokens
+    for i, row in enumerate(body["self_attn"]):
+        assert len(row) == i + 1
 
 
 def test_infer_with_unloadable_checkpoint_returns_4xx_not_500(tmp_path):

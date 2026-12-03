@@ -8,17 +8,43 @@ module just wires HTTP onto those.
 
 from __future__ import annotations
 
+import base64
+import io
 from pathlib import Path
 
+import numpy as np
+import torch
 from flask import Flask, jsonify, render_template, request, send_file
+from PIL import Image
 
-from hmer_latex.inspect import inspect_image, prepare_image
+from hmer_latex.inspect import inspect_image, prepare_image, reduce_attention
 from hmer_latex.metrics import align_tokens
 
 from .registry import ModelRegistry
 from .samples import SampleStore
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
+
+
+def _preprocessed_image_data_url(image_tensor: torch.Tensor) -> str:
+    """`(1, 1, H, W)` model-input tensor -> `data:image/png;base64,...`.
+
+    `prepare_image` (via `data/datasets.py::default_transform`) inverts
+    polarity relative to the source PNG: ink=1.0, background=0.0 (see that
+    module's docstring). Displaying the raw float values as grayscale would
+    render ink as *white* on a *black* background -- the opposite of how a
+    person reads a scanned expression. Invert back (`1 - x`) before scaling
+    to `[0, 255]` so the encoded PNG looks like an ordinary black-ink-on-
+    white-background image, matching what a viewer expects regardless of
+    what polarity convention the model happens to train on internally.
+    """
+    arr = image_tensor.detach().to("cpu").squeeze(0).squeeze(0).clamp(0.0, 1.0).numpy()
+    pixels = ((1.0 - arr) * 255.0).round().astype(np.uint8)
+    pil_image = Image.fromarray(pixels, mode="L")
+    buf = io.BytesIO()
+    pil_image.save(buf, format="PNG")
+    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
 
 
 class ApiError(Exception):
@@ -105,6 +131,33 @@ def create_app(
 
         diff = align_tokens(pred_tokens, reference_tokens)
 
+        num_layers = result.self_attn.shape[0]
+        last_layer = num_layers - 1
+
+        # Default reduction: last decoder layer (most interpretable
+        # alignment signal; averaging over layers blends qualitatively
+        # different behaviors -- see plan notes), mean over heads.
+        cross_attn_reduced = reduce_attention(result.cross_attn, layer=last_layer, head="mean")  # (T, H', W')
+        self_attn_reduced = reduce_attention(result.self_attn, layer=last_layer, head="mean")  # (T, T)
+
+        # Offset convention (see inspect.py's topk docstring for the
+        # underlying decoder-position bookkeeping this mirrors): both
+        # cross_attn[i] and self_attn[i] (0-indexed over pred_tokens) are
+        # decoder position i in the full <sos>-prefixed sequence -- the
+        # SAME position topk[i] describes, i.e. "the attention that
+        # informed the production of pred_tokens[i]". Self-attention's
+        # causal row at position i covers positions 0..i inclusive
+        # (length i + 1). Keeping both at the same query position means a
+        # single hovered token answers "why was this token predicted" for
+        # both the image overlay and the back-reference over prior tokens,
+        # with no extra offset for the frontend to track.
+        cross_attn_json = [
+            [[round(v, 4) for v in row] for row in cell.tolist()] for cell in cross_attn_reduced[: len(pred_tokens)]
+        ]
+        self_attn_json = [
+            [round(v, 4) for v in self_attn_reduced[i, : i + 1].tolist()] for i in range(len(pred_tokens))
+        ]
+
         return jsonify(
             {
                 "latex": " ".join(pred_tokens),
@@ -113,6 +166,14 @@ def create_app(
                 "reference_tokens": reference_tokens,
                 "diff": [[op, pred_idx, ref_idx] for op, pred_idx, ref_idx in diff],
                 "exact_match": pred_tokens == reference_tokens,
+                "grid": list(result.grid),
+                "stride": result.stride,
+                "image_size": list(result.image_size),
+                "layers": num_layers,
+                "heads": result.self_attn.shape[1],
+                "preprocessed_image": _preprocessed_image_data_url(image_tensor),
+                "cross_attn": cross_attn_json,
+                "self_attn": self_attn_json,
             }
         )
 
