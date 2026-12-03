@@ -318,7 +318,7 @@ def score_best_checkpoint(
     `train.beam_width`/`train.bidirectional`.
     """
     print(f"\nScoring '{checkpoint}' on the full val and test splits...")
-    model, _, _ = load_for_inference(checkpoint, device)
+    model, _, _, _ = load_for_inference(checkpoint, device)
 
     results: dict = {}
     for split, data_dir in (("val", config.data.val_dir), ("test", config.data.test_dir)):

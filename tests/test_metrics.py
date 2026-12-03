@@ -1,6 +1,10 @@
 """expression_metrics: the tolerance bands and the token-weighted SER."""
 
-from hmer_latex.metrics import expression_metrics
+import random
+
+import editdistance
+
+from hmer_latex.metrics import align_tokens, expression_metrics
 
 
 def toks(s: str) -> list[str]:
@@ -52,3 +56,86 @@ def test_symbol_error_rate_is_token_weighted():
 
 def test_empty_input_does_not_divide_by_zero():
     assert expression_metrics([], [])["n"] == 0
+
+
+def _edit_op_count(ops: list[tuple[str, int | None, int | None]]) -> int:
+    return sum(op != "equal" for op, _, _ in ops)
+
+
+def _reconstruct(ops, pred, ref) -> tuple[list[str], list[str]]:
+    """Rebuild pred/ref from the alignment, to check it's actually faithful."""
+    got_pred = [pred[pi] for op, pi, _ in ops if pi is not None]
+    got_ref = [ref[ri] for op, _, ri in ops if ri is not None]
+    return got_pred, got_ref
+
+
+def test_align_tokens_empty():
+    ops = align_tokens([], [])
+    assert ops == []
+
+
+def test_align_tokens_identical():
+    seq = toks("x ^ { 2 } + y ^ { 2 }")
+    ops = align_tokens(seq, seq)
+    assert all(op == "equal" for op, _, _ in ops)
+    assert _edit_op_count(ops) == 0 == editdistance.eval(seq, seq)
+
+
+def test_align_tokens_pure_substitution():
+    pred, ref = toks("a - b"), toks("a + b")
+    ops = align_tokens(pred, ref)
+    assert _edit_op_count(ops) == editdistance.eval(pred, ref) == 1
+    assert sum(op == "sub" for op, _, _ in ops) == 1
+
+
+def test_align_tokens_pure_insertion():
+    pred, ref = toks("a + b + c"), toks("a + b")
+    ops = align_tokens(pred, ref)
+    assert _edit_op_count(ops) == editdistance.eval(pred, ref)
+    assert all(op in ("equal", "ins") for op, _, _ in ops)
+    assert sum(op == "ins" for op, _, _ in ops) >= 1
+
+
+def test_align_tokens_pure_deletion():
+    pred, ref = toks("a + b"), toks("a + b + c")
+    ops = align_tokens(pred, ref)
+    assert _edit_op_count(ops) == editdistance.eval(pred, ref)
+    assert all(op in ("equal", "del") for op, _, _ in ops)
+    assert sum(op == "del" for op, _, _ in ops) >= 1
+
+
+def test_align_tokens_mixed():
+    pred, ref = toks("x y z w v"), toks("a + b")
+    ops = align_tokens(pred, ref)
+    assert _edit_op_count(ops) == editdistance.eval(pred, ref)
+
+
+def test_align_tokens_reconstructs_both_sequences():
+    pred, ref = toks("x ^ { 2 } + y ^ { 2 } = 1"), toks("x ^ { 2 } - y ^ { 2 } = 1")
+    ops = align_tokens(pred, ref)
+    got_pred, got_ref = _reconstruct(ops, pred, ref)
+    assert got_pred == pred
+    assert got_ref == ref
+
+
+def test_align_tokens_matches_editdistance_on_random_sequences():
+    """The whole point: op count must exactly equal editdistance.eval.
+
+    Run over many random token sequences of varying length/vocab, not just
+    the hand-built cases above, so the DP and backtrace are checked against
+    editdistance's own distance computation rather than against each other.
+    """
+    rng = random.Random(0)
+    vocab = ["a", "b", "c", "\\frac", "\\alpha", "+", "-", "=", "^", "_"]
+    for _ in range(200):
+        pred_len = rng.randint(0, 10)
+        ref_len = rng.randint(0, 10)
+        pred = [rng.choice(vocab) for _ in range(pred_len)]
+        ref = [rng.choice(vocab) for _ in range(ref_len)]
+
+        ops = align_tokens(pred, ref)
+        assert _edit_op_count(ops) == editdistance.eval(pred, ref)
+
+        got_pred, got_ref = _reconstruct(ops, pred, ref)
+        assert got_pred == pred
+        assert got_ref == ref
