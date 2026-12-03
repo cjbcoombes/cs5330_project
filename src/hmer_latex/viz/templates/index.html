@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>HMER Inference Viz</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 2rem; max-width: 900px; }
+    h1 { font-size: 1.3rem; }
+    .row { display: flex; gap: 1.5rem; flex-wrap: wrap; margin-bottom: 1rem; }
+    label { display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.25rem; }
+    select { min-width: 320px; padding: 0.3rem; }
+    option[disabled] { color: #999; }
+    button { padding: 0.4rem 1rem; cursor: pointer; }
+    button:disabled { cursor: not-allowed; opacity: 0.6; }
+    #sample-image { max-width: 100%; border: 1px solid #ccc; margin-top: 0.5rem; }
+    .latex-box {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: #f5f5f5;
+      padding: 0.6rem;
+      border-radius: 4px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .diff-box { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1rem; line-height: 1.8; }
+    .tok { padding: 0 0.15rem; border-radius: 3px; }
+    .tok-equal { }
+    .tok-sub { background: #fff3cd; text-decoration: line-through; }
+    .tok-sub-new { background: #fff3cd; }
+    .tok-ins { background: #d4f7d4; }
+    .tok-del { background: #fbd4d4; text-decoration: line-through; }
+    #match-indicator { font-weight: 700; margin-left: 0.5rem; }
+    .match-true { color: #1a7a1a; }
+    .match-false { color: #a11616; }
+    #error-box { color: #a11616; margin-top: 0.5rem; }
+    section { margin-top: 1.25rem; }
+  </style>
+</head>
+<body>
+  <h1>HMER Inference Viz (M2 skeleton)</h1>
+
+  <div class="row">
+    <div>
+      <label for="checkpoint-select">Checkpoint</label>
+      <select id="checkpoint-select"></select>
+    </div>
+    <div>
+      <label for="sample-select">Sample</label>
+      <select id="sample-select"></select>
+    </div>
+  </div>
+
+  <div>
+    <img id="sample-image" alt="selected sample" hidden>
+  </div>
+
+  <div class="row">
+    <button id="run-button" disabled>Run</button>
+    <span id="match-indicator"></span>
+  </div>
+
+  <div id="error-box"></div>
+
+  <section>
+    <label>Predicted LaTeX</label>
+    <div id="pred-latex" class="latex-box"></div>
+  </section>
+
+  <section>
+    <label>Ground truth LaTeX</label>
+    <div id="ref-latex" class="latex-box"></div>
+  </section>
+
+  <section>
+    <label>Token diff (pred vs. reference)</label>
+    <div id="diff-box" class="diff-box"></div>
+  </section>
+
+  <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>
