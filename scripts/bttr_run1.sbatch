@@ -21,7 +21,7 @@
 #SBATCH --time=04:00:00
 #SBATCH --output=bttr_run1_%j.log
 
-cd "$(dirname "$0")/.."
+cd "$SLURM_SUBMIT_DIR"
 uv run python -m hmer_latex.train --preset bttr_run1 \
-    --set train.epochs=8 \
+    --set train.epochs=500 \
     --append-job-id
