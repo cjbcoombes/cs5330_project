@@ -28,11 +28,57 @@
     .tok-sub-new { background: #fff3cd; }
     .tok-ins { background: #d4f7d4; }
     .tok-del { background: #fbd4d4; text-decoration: line-through; }
+    .tok[data-pred-idx] { cursor: pointer; }
+    .tok-active { outline: 2px solid #2b6cb0; outline-offset: 1px; }
     #match-indicator { font-weight: 700; margin-left: 0.5rem; }
     .match-true { color: #1a7a1a; }
     .match-false { color: #a11616; }
     #error-box { color: #a11616; margin-top: 0.5rem; }
     section { margin-top: 1.25rem; }
+    section > label, section > h2 { display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.25rem; }
+    .attn-hint { font-size: 0.8rem; color: #666; font-weight: 400; margin-left: 0.4rem; }
+
+    #overlay-container {
+      position: relative;
+      display: inline-block;
+      max-width: 100%;
+    }
+    #preprocessed-image {
+      display: block;
+      width: 100%;
+      max-width: 500px;
+      border: 1px solid #ccc;
+    }
+    #overlay-canvas {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+
+    .self-attn-strip { display: flex; flex-wrap: wrap; gap: 0.3rem; align-items: flex-end; }
+    .self-attn-cell {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.9rem;
+      padding: 0.2rem 0.35rem;
+      border-radius: 3px;
+      border: 1px solid #ddd;
+      background: #fff;
+      text-align: center;
+      min-width: 1.5rem;
+    }
+    .self-attn-cell.self-attn-query {
+      border: 2px solid #2b6cb0;
+      font-weight: 700;
+    }
+    .self-attn-weight {
+      display: block;
+      font-size: 0.65rem;
+      color: #555;
+    }
+    #no-active-token-hint { color: #888; font-style: italic; }
   </style>
 </head>
 <body>
@@ -71,8 +117,22 @@
   </section>
 
   <section>
-    <label>Token diff (pred vs. reference)</label>
+    <label>Token diff (pred vs. reference)<span class="attn-hint">hover or click a token to inspect its attention</span></label>
     <div id="diff-box" class="diff-box"></div>
+  </section>
+
+  <section>
+    <h2>Cross-attention<span id="cross-attn-label" class="attn-hint"></span></h2>
+    <div id="overlay-container">
+      <img id="preprocessed-image" alt="preprocessed model input" hidden>
+      <canvas id="overlay-canvas" hidden></canvas>
+    </div>
+    <div id="no-active-token-hint">Run inference, then hover/click a predicted token above to see what the model attended to.</div>
+  </section>
+
+  <section>
+    <h2>Self-attention<span id="self-attn-label" class="attn-hint"></span></h2>
+    <div id="self-attn-strip" class="self-attn-strip"></div>
   </section>
 
   <script src="{{ url_for('static', filename='js/app.js') }}"></script>
