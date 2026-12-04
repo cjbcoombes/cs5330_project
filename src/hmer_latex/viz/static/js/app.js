@@ -3,6 +3,15 @@
 const checkpointSelect = document.getElementById("checkpoint-select");
 const sampleSelect = document.getElementById("sample-select");
 const sampleImage = document.getElementById("sample-image");
+const samplePickerContainer = document.getElementById("sample-picker-container");
+const sampleImageContainer = document.getElementById("sample-image-container");
+const drawContainer = document.getElementById("draw-container");
+const drawCanvas = document.getElementById("draw-canvas");
+const drawCanvasCtx = drawCanvas.getContext("2d");
+const undoStrokeButton = document.getElementById("undo-stroke-button");
+const clearCanvasButton = document.getElementById("clear-canvas-button");
+const modeSampleRadio = document.getElementById("mode-sample");
+const modeDrawRadio = document.getElementById("mode-draw");
 const runButton = document.getElementById("run-button");
 const matchIndicator = document.getElementById("match-indicator");
 const errorBox = document.getElementById("error-box");
@@ -31,6 +40,14 @@ const topkPanel = document.getElementById("topk-panel");
 let lastResult = null;
 let activeTokenIndex = -1;
 
+// Drawing state for the "Draw" input mode: `strokes` is `number[][][]`
+// (strokes -> points -> [x, y]), in canvas-pixel coordinates (the backend
+// auto-scales, so these are sent as-is with no client-side normalization).
+// `currentStroke` is the in-progress stroke being accumulated between
+// pointerdown and pointerup/pointercancel, or null when no pointer is down.
+let strokes = [];
+let currentStroke = null;
+
 function clearError() {
   errorBox.textContent = "";
 }
@@ -39,8 +56,104 @@ function showError(message) {
   errorBox.textContent = message;
 }
 
+function isDrawMode() {
+  return modeDrawRadio.checked;
+}
+
 function updateRunButtonState() {
-  runButton.disabled = !checkpointSelect.value || !sampleSelect.value;
+  const hasInput = isDrawMode() ? strokes.length > 0 : !!sampleSelect.value;
+  runButton.disabled = !checkpointSelect.value || !hasInput;
+}
+
+// Converts a PointerEvent's client coordinates into canvas-pixel
+// coordinates, accounting for the canvas's displayed CSS size possibly
+// differing from its actual pixel buffer size (width/height attributes).
+function canvasPointFromEvent(evt) {
+  const rect = drawCanvas.getBoundingClientRect();
+  const scaleX = drawCanvas.width / rect.width;
+  const scaleY = drawCanvas.height / rect.height;
+  return [(evt.clientX - rect.left) * scaleX, (evt.clientY - rect.top) * scaleY];
+}
+
+function redrawStrokes() {
+  drawCanvasCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+  drawCanvasCtx.fillStyle = "#fff";
+  drawCanvasCtx.fillRect(0, 0, drawCanvas.width, drawCanvas.height);
+  drawCanvasCtx.strokeStyle = "#000";
+  drawCanvasCtx.lineWidth = 3.5;
+  drawCanvasCtx.lineCap = "round";
+  drawCanvasCtx.lineJoin = "round";
+  for (const stroke of strokes) {
+    if (stroke.length === 0) continue;
+    drawCanvasCtx.beginPath();
+    drawCanvasCtx.moveTo(stroke[0][0], stroke[0][1]);
+    for (let i = 1; i < stroke.length; i++) {
+      drawCanvasCtx.lineTo(stroke[i][0], stroke[i][1]);
+    }
+    drawCanvasCtx.stroke();
+  }
+}
+
+function handlePointerDown(evt) {
+  evt.preventDefault();
+  try {
+    drawCanvas.setPointerCapture(evt.pointerId);
+  } catch {
+    // no-op: capture is a nice-to-have (keeps the stroke tracking even if
+    // the pointer leaves the canvas mid-drag) but isn't required for
+    // correctness, and some pointer ids (e.g. synthetic events) can't be
+    // captured at all.
+  }
+  currentStroke = [canvasPointFromEvent(evt)];
+  drawCanvasCtx.strokeStyle = "#000";
+  drawCanvasCtx.lineWidth = 3.5;
+  drawCanvasCtx.lineCap = "round";
+  drawCanvasCtx.lineJoin = "round";
+  drawCanvasCtx.beginPath();
+  drawCanvasCtx.moveTo(currentStroke[0][0], currentStroke[0][1]);
+}
+
+function handlePointerMove(evt) {
+  if (!currentStroke) return;
+  const [x, y] = canvasPointFromEvent(evt);
+  currentStroke.push([x, y]);
+  drawCanvasCtx.lineTo(x, y);
+  drawCanvasCtx.stroke();
+}
+
+function finishStroke(evt) {
+  if (!currentStroke) return;
+  if (currentStroke.length > 1) {
+    strokes.push(currentStroke);
+  }
+  currentStroke = null;
+  try {
+    drawCanvas.releasePointerCapture(evt.pointerId);
+  } catch {
+    // no-op: capture may already be released (e.g. pointercancel)
+  }
+  updateRunButtonState();
+}
+
+function clearDrawing() {
+  strokes = [];
+  currentStroke = null;
+  redrawStrokes();
+  updateRunButtonState();
+}
+
+function undoLastStroke() {
+  strokes.pop();
+  redrawStrokes();
+  updateRunButtonState();
+}
+
+function updateInputModeVisibility() {
+  const drawMode = isDrawMode();
+  samplePickerContainer.hidden = drawMode;
+  sampleImageContainer.hidden = drawMode;
+  drawContainer.hidden = !drawMode;
+  updateRunButtonState();
 }
 
 // Mirrors `reduce_attention` in inspect.py, client-side: `fullTensorForToken`
@@ -189,8 +302,25 @@ function applyConfidenceTint(span, predIdx, topk) {
   span.title = `model confidence in this token: ${(prob * 100).toFixed(1)}%`;
 }
 
+// `diff` is null for canvas (freehand) input, since there's no ground
+// truth to align against -- render plain, undecorated (but still
+// hoverable/clickable, still confidence-tinted) chips for each predicted
+// token instead of calling into the align_tokens-derived diff rendering.
 function renderDiffTokens(diff, predTokens, refTokens, topk) {
   diffBox.innerHTML = "";
+  if (diff === null) {
+    predTokens.forEach((tok, predIdx) => {
+      const span = document.createElement("span");
+      span.className = "tok tok-equal";
+      span.textContent = tok;
+      makeHoverable(span, predIdx);
+      applyConfidenceTint(span, predIdx, topk);
+      diffBox.appendChild(span);
+      diffBox.appendChild(document.createTextNode(" "));
+    });
+    updateActiveTokenHighlight();
+    return;
+  }
   for (const [op, predIdx, refIdx] of diff) {
     if (op === "equal") {
       const span = document.createElement("span");
@@ -463,13 +593,13 @@ async function runInference() {
 
   runButton.disabled = true;
   try {
+    const requestBody = isDrawMode()
+      ? { checkpoint_id: checkpointSelect.value, strokes }
+      : { checkpoint_id: checkpointSelect.value, sample_id: sampleSelect.value };
     const res = await fetch("/api/infer", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        checkpoint_id: checkpointSelect.value,
-        sample_id: sampleSelect.value,
-      }),
+      body: JSON.stringify(requestBody),
     });
     const body = await res.json();
     if (!res.ok) {
@@ -481,11 +611,17 @@ async function runInference() {
     populateReductionControls(body.layers, body.heads);
 
     predLatexBox.textContent = body.latex;
-    refLatexBox.textContent = body.reference;
     renderDiffTokens(body.diff, body.tokens, body.reference_tokens, body.topk);
 
-    matchIndicator.textContent = body.exact_match ? "EXACT MATCH" : "MISMATCH";
-    matchIndicator.className = body.exact_match ? "match-true" : "match-false";
+    if (body.reference === null) {
+      refLatexBox.textContent = "(no ground truth -- freehand input)";
+      matchIndicator.textContent = "";
+      matchIndicator.className = "";
+    } else {
+      refLatexBox.textContent = body.reference;
+      matchIndicator.textContent = body.exact_match ? "EXACT MATCH" : "MISMATCH";
+      matchIndicator.className = body.exact_match ? "match-true" : "match-false";
+    }
 
     preprocessedImage.src = body.preprocessed_image;
     preprocessedImage.hidden = false;
@@ -506,6 +642,18 @@ sampleSelect.addEventListener("change", () => {
   updateRunButtonState();
 });
 runButton.addEventListener("click", runInference);
+
+modeSampleRadio.addEventListener("change", updateInputModeVisibility);
+modeDrawRadio.addEventListener("change", updateInputModeVisibility);
+
+drawCanvas.addEventListener("pointerdown", handlePointerDown);
+drawCanvas.addEventListener("pointermove", handlePointerMove);
+drawCanvas.addEventListener("pointerup", finishStroke);
+drawCanvas.addEventListener("pointercancel", finishStroke);
+undoStrokeButton.addEventListener("click", undoLastStroke);
+clearCanvasButton.addEventListener("click", clearDrawing);
+
+redrawStrokes(); // paint the initial blank-white canvas
 
 // Shared layer/head reduction controls drive both attention panels at
 // once -- a change re-renders both instantly from already-fetched data,

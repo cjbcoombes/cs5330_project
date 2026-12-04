@@ -131,6 +131,19 @@
     .attn-controls-row { align-items: flex-end; }
     .attn-controls-row select { min-width: 140px; }
     .checkbox-label { font-weight: 400 !important; display: flex !important; align-items: center; gap: 0.3rem; white-space: nowrap; }
+
+    .mode-toggle { display: flex; gap: 0.75rem; }
+    .mode-toggle label { font-weight: 400; display: flex; align-items: center; gap: 0.3rem; margin-bottom: 0; }
+    #draw-canvas {
+      border: 2px solid #888;
+      border-radius: 4px;
+      background: #fff;
+      cursor: crosshair;
+      touch-action: none;
+      display: block;
+    }
+    .draw-controls { display: flex; gap: 0.5rem; margin-top: 0.4rem; }
+    #no-ref-hint { color: #888; font-style: italic; }
   </style>
 </head>
 <body>
@@ -142,13 +155,29 @@
       <select id="checkpoint-select"></select>
     </div>
     <div>
+      <label>Input source</label>
+      <div class="mode-toggle">
+        <label><input type="radio" name="input-mode" id="mode-sample" value="sample" checked> Sample</label>
+        <label><input type="radio" name="input-mode" id="mode-draw" value="draw"> Draw</label>
+      </div>
+    </div>
+    <div id="sample-picker-container">
       <label for="sample-select">Sample</label>
       <select id="sample-select"></select>
     </div>
   </div>
 
-  <div>
+  <div id="sample-image-container">
     <img id="sample-image" alt="selected sample" hidden>
+  </div>
+
+  <div id="draw-container" hidden>
+    <label for="draw-canvas">Draw a math expression</label>
+    <canvas id="draw-canvas" width="400" height="150"></canvas>
+    <div class="draw-controls">
+      <button id="undo-stroke-button" type="button">Undo</button>
+      <button id="clear-canvas-button" type="button">Clear</button>
+    </div>
   </div>
 
   <div class="row">
