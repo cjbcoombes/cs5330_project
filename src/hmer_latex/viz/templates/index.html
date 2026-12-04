@@ -22,7 +22,7 @@
       word-break: break-word;
     }
     .diff-box { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1rem; line-height: 1.8; }
-    .tok { padding: 0 0.15rem; border-radius: 3px; }
+    .tok { padding: 0 0.15rem; border-radius: 3px; border-bottom: 3px solid transparent; }
     .tok-equal { }
     .tok-sub { background: #fff3cd; text-decoration: line-through; }
     .tok-sub-new { background: #fff3cd; }
@@ -79,6 +79,58 @@
       color: #555;
     }
     #no-active-token-hint { color: #888; font-style: italic; }
+
+    .all-heads-grid { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 0.5rem; }
+    .all-heads-cell { width: 140px; }
+    .all-heads-cell-label {
+      font-size: 0.7rem;
+      color: #555;
+      text-align: center;
+      margin-bottom: 0.15rem;
+    }
+    .all-heads-mini-container { position: relative; width: 140px; display: inline-block; }
+    .all-heads-mini-image { display: block; width: 100%; border: 1px solid #ccc; }
+    .all-heads-mini-canvas {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+
+    .topk-panel { display: flex; flex-direction: column; gap: 0.25rem; max-width: 460px; }
+    .topk-row {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.85rem;
+    }
+    .topk-row-chosen { font-weight: 700; }
+    .topk-token { min-width: 5rem; }
+    .topk-chosen-badge {
+      font-size: 0.6rem;
+      font-weight: 400;
+      color: #1a7a1a;
+      margin-left: 0.3rem;
+      border: 1px solid #1a7a1a;
+      border-radius: 3px;
+      padding: 0 0.2rem;
+    }
+    .topk-bar-container {
+      flex: 1;
+      background: #eee;
+      border-radius: 3px;
+      height: 0.6rem;
+      overflow: hidden;
+    }
+    .topk-bar { display: block; height: 100%; background: #2b6cb0; }
+    .topk-prob { min-width: 3.4rem; text-align: right; color: #555; }
+
+    .attn-controls-row { align-items: flex-end; }
+    .attn-controls-row select { min-width: 140px; }
+    .checkbox-label { font-weight: 400 !important; display: flex !important; align-items: center; gap: 0.3rem; white-space: nowrap; }
   </style>
 </head>
 <body>
@@ -122,17 +174,44 @@
   </section>
 
   <section>
+    <h2>Attention drill-down<span class="attn-hint">applies to both cross-attention and self-attention below</span></h2>
+    <div class="row attn-controls-row">
+      <div>
+        <label for="layer-select">Layer</label>
+        <select id="layer-select"></select>
+      </div>
+      <div>
+        <label for="head-select">Head</label>
+        <select id="head-select"></select>
+      </div>
+      <div>
+        <label>&nbsp;</label>
+        <label class="checkbox-label" for="show-all-heads-checkbox">
+          <input type="checkbox" id="show-all-heads-checkbox">
+          Show all heads (cross-attention only, last layer)
+        </label>
+      </div>
+    </div>
+  </section>
+
+  <section>
     <h2>Cross-attention<span id="cross-attn-label" class="attn-hint"></span></h2>
     <div id="overlay-container">
       <img id="preprocessed-image" alt="preprocessed model input" hidden>
       <canvas id="overlay-canvas" hidden></canvas>
     </div>
+    <div id="all-heads-grid" class="all-heads-grid"></div>
     <div id="no-active-token-hint">Run inference, then hover/click a predicted token above to see what the model attended to.</div>
   </section>
 
   <section>
     <h2>Self-attention<span id="self-attn-label" class="attn-hint"></span></h2>
     <div id="self-attn-strip" class="self-attn-strip"></div>
+  </section>
+
+  <section>
+    <h2>Top-k confidence<span id="topk-label" class="attn-hint"></span></h2>
+    <div id="topk-panel" class="topk-panel"></div>
   </section>
 
   <script src="{{ url_for('static', filename='js/app.js') }}"></script>
