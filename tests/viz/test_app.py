@@ -207,6 +207,68 @@ def test_infer_includes_attention_and_image_fields(tmp_path):
         assert len(row) == i + 1
 
 
+def test_infer_includes_full_attention_and_topk_consistent_with_reduced(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    res = client.post(
+        "/api/infer",
+        json={"checkpoint_id": "good_run", "sample_id": "img_0.png"},
+    )
+    body = res.get_json()
+
+    assert res.status_code == 200
+    num_tokens = len(body["tokens"])
+    num_layers = body["layers"]
+    num_heads = body["heads"]
+    h_grid, w_grid = body["grid"]
+    last_layer = num_layers - 1
+
+    # cross_attn_full[i]: (L, nhead, H', W')
+    assert len(body["cross_attn_full"]) == num_tokens
+    for cell in body["cross_attn_full"]:
+        assert len(cell) == num_layers
+        for per_layer in cell:
+            assert len(per_layer) == num_heads
+            for per_head in per_layer:
+                assert len(per_head) == h_grid
+                for row in per_head:
+                    assert len(row) == w_grid
+
+    # self_attn_full[i]: (L, nhead, i + 1)
+    assert len(body["self_attn_full"]) == num_tokens
+    for i, cell in enumerate(body["self_attn_full"]):
+        assert len(cell) == num_layers
+        for per_layer in cell:
+            assert len(per_layer) == num_heads
+            for per_head in per_layer:
+                assert len(per_head) == i + 1
+
+    # Regression check: averaging cross_attn_full over heads at the last
+    # layer must reproduce the already-shipped cross_attn reduction
+    # (same underlying data, not a second diverging computation).
+    for i in range(num_tokens):
+        full_cell = body["cross_attn_full"][i][last_layer]  # (nhead, H', W')
+        manual_mean = np.mean(np.array(full_cell), axis=0)  # (H', W')
+        reduced_cell = np.array(body["cross_attn"][i])
+        np.testing.assert_allclose(manual_mean, reduced_cell, atol=2e-4)
+
+    # Same cross-check for self_attn_full vs self_attn.
+    for i in range(num_tokens):
+        full_cell = body["self_attn_full"][i][last_layer]  # (nhead, i + 1)
+        manual_mean = np.mean(np.array(full_cell), axis=0)  # (i + 1,)
+        reduced_cell = np.array(body["self_attn"][i])
+        np.testing.assert_allclose(manual_mean, reduced_cell, atol=2e-4)
+
+    # topk: present, length up to 5, chosen token is always rank 0.
+    assert len(body["topk"]) == num_tokens
+    for i, candidates in enumerate(body["topk"]):
+        assert 1 <= len(candidates) <= 5
+        assert candidates[0]["token"] == body["tokens"][i]
+        for c in candidates:
+            assert set(c.keys()) == {"token", "id", "prob"}
+
+
 def test_infer_with_unloadable_checkpoint_returns_4xx_not_500(tmp_path):
     app = _build_app(tmp_path, _vocab_path(tmp_path))
     client = app.test_client()

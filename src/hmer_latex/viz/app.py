@@ -26,6 +26,13 @@ from .samples import SampleStore
 _PACKAGE_DIR = Path(__file__).resolve().parent
 
 
+def _rounded_nested_list(tensor: torch.Tensor, decimals: int = 4) -> list:
+    """Tensor -> nested Python list, rounded to `decimals` -- used for every
+    attention field in the /api/infer response (reduced and full alike), so
+    rounding behavior can't drift between them."""
+    return np.round(tensor.detach().cpu().numpy(), decimals).tolist()
+
+
 def _preprocessed_image_data_url(image_tensor: torch.Tensor) -> str:
     """`(1, 1, H, W)` model-input tensor -> `data:image/png;base64,...`.
 
@@ -122,7 +129,7 @@ def create_app(
 
         image_tensor = prepare_image(image)
         with registry.inference_lock:
-            result = inspect_image(model, vocab, image_tensor, top_k=1)
+            result = inspect_image(model, vocab, image_tensor, top_k=5)
 
         # Drop the leading <sos> that inspect_image keeps for position
         # bookkeeping -- it's not part of the predicted expression and
@@ -158,6 +165,34 @@ def create_app(
             [round(v, 4) for v in self_attn_reduced[i, : i + 1].tolist()] for i in range(len(pred_tokens))
         ]
 
+        # Full (non-reduced) attention, for client-side layer/head
+        # drill-down with no extra network round trips. Same per-token
+        # indexing as cross_attn_json/self_attn_json above -- index i into
+        # `result.cross_attn`/`result.self_attn`'s T axis is the same
+        # full-sequence decoder position used there (and by topk below),
+        # just keeping the (layer, head) axes instead of reducing them.
+        #
+        # cross_attn_full[i]: (L, nhead, H', W')
+        # self_attn_full[i]: (L, nhead, i + 1)
+        cross_attn_full_json = [
+            _rounded_nested_list(result.cross_attn[:, :, i, :, :]) for i in range(len(pred_tokens))
+        ]
+        self_attn_full_json = [
+            _rounded_nested_list(result.self_attn[:, :, i, : i + 1]) for i in range(len(pred_tokens))
+        ]
+
+        # topk[i]: alternative candidates for the same decoder position as
+        # cross_attn[i]/self_attn[i] above -- i.e. topk[i][0] is always
+        # pred_tokens[i] itself for greedy decoding (see inspect.py's
+        # topk docstring and test_inspect.py's rank-0 invariant test).
+        # result.topk has one extra trailing entry (the continuation past
+        # the last predicted token, typically eos) that has no
+        # corresponding pred_tokens index -- drop it here.
+        topk_json = [
+            [{"token": c["token"], "id": c["id"], "prob": round(c["prob"], 4)} for c in candidates]
+            for candidates in result.topk[: len(pred_tokens)]
+        ]
+
         return jsonify(
             {
                 "latex": " ".join(pred_tokens),
@@ -174,6 +209,9 @@ def create_app(
                 "preprocessed_image": _preprocessed_image_data_url(image_tensor),
                 "cross_attn": cross_attn_json,
                 "self_attn": self_attn_json,
+                "cross_attn_full": cross_attn_full_json,
+                "self_attn_full": self_attn_full_json,
+                "topk": topk_json,
             }
         )
 
