@@ -296,6 +296,107 @@ def test_infer_with_unknown_checkpoint_id_returns_4xx(tmp_path):
     assert "error" in res.get_json()
 
 
+def test_infer_with_strokes_returns_null_reference_fields(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    strokes = [
+        [[0, 0], [10, 0], [10, 10]],  # an "L" shape
+        [[15, 5], [20, 5]],
+    ]
+    res = client.post(
+        "/api/infer",
+        json={"checkpoint_id": "good_run", "strokes": strokes},
+    )
+    body = res.get_json()
+
+    assert res.status_code == 200
+    assert isinstance(body["latex"], str)
+    assert isinstance(body["tokens"], list)
+    assert body["reference"] is None
+    assert body["reference_tokens"] is None
+    assert body["diff"] is None
+    assert body["exact_match"] is None
+
+    # Everything else is populated exactly as for the sample-id path.
+    num_tokens = len(body["tokens"])
+    assert isinstance(body["grid"], list) and len(body["grid"]) == 2
+    assert isinstance(body["preprocessed_image"], str)
+    assert body["preprocessed_image"].startswith("data:image/png;base64,")
+    assert len(body["cross_attn"]) == num_tokens
+    assert len(body["self_attn"]) == num_tokens
+    assert len(body["topk"]) == num_tokens
+
+
+def test_infer_with_both_sample_id_and_strokes_returns_4xx(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    res = client.post(
+        "/api/infer",
+        json={
+            "checkpoint_id": "good_run",
+            "sample_id": "img_0.png",
+            "strokes": [[[0, 0], [1, 1]]],
+        },
+    )
+
+    assert res.status_code == 400
+    assert "error" in res.get_json()
+
+
+def test_infer_with_neither_sample_id_nor_strokes_returns_4xx(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    res = client.post(
+        "/api/infer",
+        json={"checkpoint_id": "good_run"},
+    )
+
+    assert res.status_code == 400
+    assert "error" in res.get_json()
+
+
+def test_infer_with_empty_strokes_list_returns_4xx_not_500(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    res = client.post(
+        "/api/infer",
+        json={"checkpoint_id": "good_run", "strokes": []},
+    )
+
+    assert res.status_code == 400
+    assert "error" in res.get_json()
+
+
+def test_infer_with_empty_stroke_returns_4xx_not_500(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    res = client.post(
+        "/api/infer",
+        json={"checkpoint_id": "good_run", "strokes": [[]]},
+    )
+
+    assert res.status_code == 400
+    assert "error" in res.get_json()
+
+
+def test_infer_with_malformed_point_returns_4xx_not_500(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    res = client.post(
+        "/api/infer",
+        json={"checkpoint_id": "good_run", "strokes": [[[1, 2, 3]]]},
+    )
+
+    assert res.status_code == 400
+    assert "error" in res.get_json()
+
+
 def test_infer_with_unknown_sample_id_returns_4xx(tmp_path):
     app = _build_app(tmp_path, _vocab_path(tmp_path))
     client = app.test_client()

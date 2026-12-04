@@ -17,6 +17,7 @@ import torch
 from flask import Flask, jsonify, render_template, request, send_file
 from PIL import Image
 
+from hmer_latex.data.render_inkml import render_strokes
 from hmer_latex.inspect import inspect_image, prepare_image, reduce_attention
 from hmer_latex.metrics import align_tokens
 
@@ -52,6 +53,34 @@ def _preprocessed_image_data_url(image_tensor: torch.Tensor) -> str:
     pil_image.save(buf, format="PNG")
     encoded = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/png;base64,{encoded}"
+
+
+def _strokes_to_arrays(raw_strokes: object) -> list[np.ndarray]:
+    """Validate and convert the JSON `strokes` field (list of strokes, each
+    a list of `[x, y]` pairs) into the `list[np.ndarray]` shape `render_strokes`
+    expects. Raises `ApiError` (400) on any malformed input, so garbage from
+    a client never reaches `render_strokes`/numpy as an unhandled exception.
+    """
+    if not isinstance(raw_strokes, list) or len(raw_strokes) == 0:
+        raise ApiError("'strokes' must be a non-empty list of strokes", 400)
+
+    arrays: list[np.ndarray] = []
+    for stroke_idx, stroke in enumerate(raw_strokes):
+        if not isinstance(stroke, list) or len(stroke) == 0:
+            raise ApiError(f"stroke {stroke_idx} must be a non-empty list of [x, y] points", 400)
+        points: list[list[float]] = []
+        for point_idx, point in enumerate(stroke):
+            if (
+                not isinstance(point, (list, tuple))
+                or len(point) != 2
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in point)
+            ):
+                raise ApiError(
+                    f"stroke {stroke_idx} point {point_idx} must be a [x, y] pair of numbers", 400
+                )
+            points.append([float(point[0]), float(point[1])])
+        arrays.append(np.asarray(points, dtype=np.float64))
+    return arrays
 
 
 class ApiError(Exception):
@@ -112,13 +141,23 @@ def create_app(
         body = request.get_json(silent=True) or {}
         checkpoint_id = body.get("checkpoint_id")
         sample_id = body.get("sample_id")
-        if not checkpoint_id or not sample_id:
-            raise ApiError("'checkpoint_id' and 'sample_id' are both required", 400)
+        raw_strokes = body.get("strokes")
+        if not checkpoint_id:
+            raise ApiError("'checkpoint_id' is required", 400)
+        if sample_id and raw_strokes is not None:
+            raise ApiError("provide exactly one of 'sample_id' or 'strokes', not both", 400)
+        if not sample_id and raw_strokes is None:
+            raise ApiError("'checkpoint_id' and exactly one of 'sample_id'/'strokes' are required", 400)
 
-        try:
-            image, reference_tokens = samples.get_sample(sample_id)
-        except KeyError as e:
-            raise ApiError(str(e), 404) from e
+        if sample_id:
+            try:
+                image, reference_tokens = samples.get_sample(sample_id)
+            except KeyError as e:
+                raise ApiError(str(e), 404) from e
+        else:
+            stroke_arrays = _strokes_to_arrays(raw_strokes)
+            image = render_strokes(stroke_arrays)
+            reference_tokens = None
 
         try:
             model, vocab, _device = registry.get_model(checkpoint_id)
@@ -136,7 +175,15 @@ def create_app(
         # would otherwise show up as a spurious "ins" in the diff.
         pred_tokens = result.tokens[1:]
 
-        diff = align_tokens(pred_tokens, reference_tokens)
+        if reference_tokens is not None:
+            diff = align_tokens(pred_tokens, reference_tokens)
+            reference = " ".join(reference_tokens)
+            exact_match = pred_tokens == reference_tokens
+            diff_json = [[op, pred_idx, ref_idx] for op, pred_idx, ref_idx in diff]
+        else:
+            reference = None
+            exact_match = None
+            diff_json = None
 
         num_layers = result.self_attn.shape[0]
         last_layer = num_layers - 1
@@ -197,10 +244,10 @@ def create_app(
             {
                 "latex": " ".join(pred_tokens),
                 "tokens": pred_tokens,
-                "reference": " ".join(reference_tokens),
+                "reference": reference,
                 "reference_tokens": reference_tokens,
-                "diff": [[op, pred_idx, ref_idx] for op, pred_idx, ref_idx in diff],
-                "exact_match": pred_tokens == reference_tokens,
+                "diff": diff_json,
+                "exact_match": exact_match,
                 "grid": list(result.grid),
                 "stride": result.stride,
                 "image_size": list(result.image_size),
