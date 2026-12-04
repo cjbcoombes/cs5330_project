@@ -17,6 +17,8 @@ const matchIndicator = document.getElementById("match-indicator");
 const errorBox = document.getElementById("error-box");
 const predLatexBox = document.getElementById("pred-latex");
 const refLatexBox = document.getElementById("ref-latex");
+const predTypesetBox = document.getElementById("pred-typeset");
+const refTypesetBox = document.getElementById("ref-typeset");
 const diffBox = document.getElementById("diff-box");
 const preprocessedImage = document.getElementById("preprocessed-image");
 const overlayCanvas = document.getElementById("overlay-canvas");
@@ -576,11 +578,61 @@ function renderTopkPanel() {
   });
 }
 
+// Attempts to typeset `latexStr` (the space-joined token string already
+// returned by /api/infer, e.g. "\frac 1 { 1 9 2 }" -- LaTeX itself ignores
+// whitespace between tokens in essentially all contexts that matter here,
+// so this is safe to feed to KaTeX as-is) into `container` via katex.render.
+// On success, shows the typeset math. On failure (KaTeX throws a ParseError
+// for malformed/unbalanced LaTeX -- expected to happen often, especially
+// for ground truth and early-training predictions per the plan doc), shows
+// a small, clearly-marked "couldn't render" state instead of letting the
+// exception propagate -- this must never break the rest of the page.
+// `placeholderText`, if given, is shown verbatim (no typeset attempt) --
+// used for the "(no ground truth -- freehand input)" case.
+function renderTypeset(container, latexStr, placeholderText) {
+  container.innerHTML = "";
+  container.classList.remove("typeset-error");
+
+  if (placeholderText !== undefined) {
+    const span = document.createElement("span");
+    span.className = "latex-box-placeholder";
+    span.textContent = placeholderText;
+    container.appendChild(span);
+    return;
+  }
+
+  try {
+    katex.render(latexStr, container, { throwOnError: true, displayMode: true });
+  } catch (err) {
+    container.innerHTML = "";
+    container.classList.add("typeset-error");
+
+    const label = document.createElement("div");
+    label.className = "typeset-error-label";
+    label.textContent = "⚠ couldn't render as LaTeX";
+    container.appendChild(label);
+
+    const raw = document.createElement("div");
+    raw.className = "latex-box";
+    raw.textContent = latexStr;
+    container.appendChild(raw);
+
+    const detail = document.createElement("span");
+    detail.className = "typeset-error-detail";
+    detail.textContent = err && err.message ? err.message : String(err);
+    container.appendChild(detail);
+  }
+}
+
 async function runInference() {
   clearError();
   matchIndicator.textContent = "";
   predLatexBox.textContent = "";
   refLatexBox.textContent = "";
+  predTypesetBox.innerHTML = "";
+  predTypesetBox.classList.remove("typeset-error");
+  refTypesetBox.innerHTML = "";
+  refTypesetBox.classList.remove("typeset-error");
   diffBox.innerHTML = "";
   lastResult = null;
   activeTokenIndex = -1;
@@ -611,14 +663,17 @@ async function runInference() {
     populateReductionControls(body.layers, body.heads);
 
     predLatexBox.textContent = body.latex;
+    renderTypeset(predTypesetBox, body.latex);
     renderDiffTokens(body.diff, body.tokens, body.reference_tokens, body.topk);
 
     if (body.reference === null) {
       refLatexBox.textContent = "(no ground truth -- freehand input)";
+      renderTypeset(refTypesetBox, null, "(no ground truth -- freehand input)");
       matchIndicator.textContent = "";
       matchIndicator.className = "";
     } else {
       refLatexBox.textContent = body.reference;
+      renderTypeset(refTypesetBox, body.reference);
       matchIndicator.textContent = body.exact_match ? "EXACT MATCH" : "MISMATCH";
       matchIndicator.className = body.exact_match ? "match-true" : "match-false";
     }

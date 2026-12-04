@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <title>HMER Inference Viz</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='vendor/katex/katex.min.css') }}">
   <style>
     body { font-family: system-ui, sans-serif; margin: 2rem; max-width: 900px; }
     h1 { font-size: 1.3rem; }
@@ -144,6 +145,50 @@
     }
     .draw-controls { display: flex; gap: 0.5rem; margin-top: 0.4rem; }
     #no-ref-hint { color: #888; font-style: italic; }
+
+    .typeset-box {
+      padding: 0.75rem 1rem;
+      border-radius: 4px;
+      background: #fff;
+      border: 1px solid #ddd;
+      font-size: 1.3rem;
+      min-height: 1.6rem;
+      margin-bottom: 0.4rem;
+      overflow-x: auto;
+    }
+    .typeset-box.typeset-error {
+      background: #fbf3e3;
+      border-color: #e0c88a;
+    }
+    .typeset-error-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      font-family: system-ui, sans-serif;
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: #8a6d1f;
+      margin-bottom: 0.3rem;
+    }
+    .typeset-error-detail {
+      display: block;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.75rem;
+      color: #96641a;
+      margin-top: 0.3rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .latex-box.latex-box-raw {
+      font-size: 0.85rem;
+      color: #555;
+      background: #f9f9f9;
+    }
+    .latex-box-placeholder {
+      font-family: system-ui, sans-serif;
+      color: #888;
+      font-style: italic;
+    }
   </style>
 </head>
 <body>
@@ -189,12 +234,14 @@
 
   <section>
     <label>Predicted LaTeX</label>
-    <div id="pred-latex" class="latex-box"></div>
+    <div id="pred-typeset" class="typeset-box"></div>
+    <div id="pred-latex" class="latex-box latex-box-raw"></div>
   </section>
 
   <section>
     <label>Ground truth LaTeX</label>
-    <div id="ref-latex" class="latex-box"></div>
+    <div id="ref-typeset" class="typeset-box"></div>
+    <div id="ref-latex" class="latex-box latex-box-raw"></div>
   </section>
 
   <section>
@@ -243,6 +290,7 @@
     <div id="topk-panel" class="topk-panel"></div>
   </section>
 
+  <script src="{{ url_for('static', filename='vendor/katex/katex.min.js') }}"></script>
   <script src="{{ url_for('static', filename='js/app.js') }}"></script>
 </body>
 </html>
