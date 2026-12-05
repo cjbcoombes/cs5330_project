@@ -38,7 +38,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 from tqdm import tqdm
 
-from hmer_latex.data.vocab import tokenize_latex
+from hmer_latex.data.vocab import is_corrupt_label, tokenize_latex
 
 INKML_NS = {"ink": "http://www.w3.org/2003/InkML"}
 
@@ -151,7 +151,7 @@ def render_dataset(
     out_dir: Path,
     show_progress: bool = True,
     **render_kwargs,
-) -> tuple[int, int]:
+) -> tuple[int, int, int]:
     """Render every .inkml file under `inkml_dirs` to PNGs in `out_dir`,
     alongside a labels.tsv mapping image filename -> tokenized LaTeX.
 
@@ -160,7 +160,10 @@ def render_dataset(
     dirs explicitly is also what keeps the 147k-file Artificial_data corpus
     out -- never point this at a whole `train/` tree.
 
-    Returns (n_written, n_skipped).
+    Returns (n_written, n_skipped, n_corrupt). n_corrupt (see
+    vocab.is_corrupt_label) is also included in n_skipped; it's broken out
+    separately so callers can report it the way prepare_hme100k.py reports
+    its CJK drop.
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -171,6 +174,7 @@ def render_dataset(
 
     rows: list[tuple[str, str]] = []
     skipped = 0
+    corrupt = 0
     for path in tqdm(paths, desc=out_dir.name, disable=not show_progress):
         try:
             image, label = render_inkml_file(path, **render_kwargs)
@@ -182,6 +186,11 @@ def render_dataset(
             tqdm.write(f"  skipped {path.name}: empty label")
             skipped += 1
             continue
+        if is_corrupt_label(label):
+            tqdm.write(f"  skipped {path.name}: corrupt label ({label!r})")
+            skipped += 1
+            corrupt += 1
+            continue
         filename = f"{path.stem}.png"
         image.save(out_dir / filename)
         rows.append((filename, label))
@@ -190,7 +199,7 @@ def render_dataset(
     with open(out_dir / "labels.tsv", "w", newline="") as f:
         csv.writer(f, delimiter="\t").writerows(rows)
 
-    return len(rows), skipped
+    return len(rows), skipped, corrupt
 
 
 def main() -> None:
@@ -202,14 +211,14 @@ def main() -> None:
     parser.add_argument("--stroke-width", type=int, default=3)
     args = parser.parse_args()
 
-    written, skipped = render_dataset(
+    written, skipped, corrupt = render_dataset(
         args.inkml_dirs,
         args.out_dir,
         target_height=args.target_height,
         max_width=args.max_width,
         stroke_width=args.stroke_width,
     )
-    print(f"{args.out_dir}: wrote {written}, skipped {skipped}")
+    print(f"{args.out_dir}: wrote {written}, skipped {skipped} ({corrupt} corrupt)")
 
 
 if __name__ == "__main__":

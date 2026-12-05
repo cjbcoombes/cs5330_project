@@ -146,6 +146,76 @@ def test_r2l_targets_pad_fill_matches_the_l2r_convention():
     assert tgt_out[0].tolist() == [4, 5, EOS, PAD, PAD, PAD]
 
 
+def test_labels_file_override_reads_the_right_file(tmp_path):
+    """HMEDataset(labels_file=...) lets one split dir serve several label
+    subsets over the same images (e.g. hme100k_test's easy/medium/hard)."""
+    from PIL import Image
+
+    from hmer_latex.data.datasets import HMEDataset
+
+    Image.new("L", (8, 8), 255).save(tmp_path / "a.png")
+    with open(tmp_path / "labels.tsv", "w", newline="") as f:
+        f.write("a.png\tx + 1\n")
+    with open(tmp_path / "labels_easy.tsv", "w", newline="") as f:
+        f.write("a.png\ty\n")
+
+    vocab = Vocab.build_from_labels(["x + 1", "y"])
+
+    default = HMEDataset(tmp_path, vocab)
+    assert default.samples == [("a.png", "x + 1")]
+
+    easy = HMEDataset(tmp_path, vocab, labels_file="labels_easy.tsv")
+    assert easy.samples == [("a.png", "y")]
+
+
+def test_stroke_variation_dataset_contract(tmp_path):
+    """Same __getitem__ contract as HMEDataset, .samples shape, and
+    set_epoch actually changes the draw."""
+    import numpy as np
+
+    from hmer_latex.data.datasets import StrokeVariationDataset
+    from hmer_latex.data.stroke_cache import save_stroke_cache
+    from hmer_latex.data.variations import LEVELS
+
+    inkml = """<ink xmlns="http://www.w3.org/2003/InkML">
+<traceFormat><channel name="X" type="decimal"/><channel name="Y" type="decimal"/></traceFormat>
+<annotation type="truth">$x^{2}$</annotation>
+<trace id="0">10 10, 20 20, 30 10</trace>
+<trace id="1">40 5, 45 8</trace>
+</ink>
+"""
+    (tmp_path / "sample.inkml").write_text(inkml)
+    cache_path = tmp_path / "cache.npz"
+    save_stroke_cache([tmp_path], cache_path, show_progress=False)
+
+    from hmer_latex.data.stroke_cache import StrokeCache
+
+    cache = StrokeCache(cache_path)
+    vocab = Vocab.build_from_labels(["x ^ { 2 }"])
+    dataset = StrokeVariationDataset(cache, vocab, LEVELS["large"])
+
+    assert dataset.samples == [("sample", "x ^ { 2 }")]
+    assert isinstance(dataset.samples, list)
+    assert all(isinstance(pair, tuple) and len(pair) == 2 for pair in dataset.samples)
+    assert all(isinstance(i, str) and isinstance(l, str) for i, l in dataset.samples)
+
+    image, token_ids = dataset[0]
+    assert token_ids == vocab.encode("x ^ { 2 }")
+    assert hasattr(image, "mode")  # transform=None -> still a PIL Image
+
+    # Same epoch, same idx -> identical draw.
+    image_a, _ = dataset[0]
+    image_b, _ = dataset[0]
+    np.testing.assert_array_equal(np.asarray(image_a), np.asarray(image_b))
+
+    # Changing the epoch changes the draw (same idx).
+    dataset.set_epoch(1)
+    image_c, _ = dataset[0]
+    assert np.asarray(image_c).shape != np.asarray(image_a).shape or not np.array_equal(
+        np.asarray(image_c), np.asarray(image_a)
+    )
+
+
 def test_train_transform_keeps_shape_and_polarity():
     """Augmentation runs on the PIL image, before the inversion, so it has
     to fill with white (background) rather than black (ink)."""

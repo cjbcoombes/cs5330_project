@@ -10,11 +10,14 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 
+import numpy as np
 import torch
 from PIL import Image
 from torch.utils.data import Dataset
 from torchvision import transforms
 
+from hmer_latex.data.stroke_cache import StrokeCache
+from hmer_latex.data.variations import VariationConfig, render_variant
 from hmer_latex.data.vocab import Vocab
 
 
@@ -64,11 +67,16 @@ def train_transform(degrees: float = 2.0, scale: tuple[float, float] = (0.9, 1.1
 class HMEDataset(Dataset):
     """A directory of (image, LaTeX label) pairs."""
 
-    def __init__(self, data_dir: Path, vocab: Vocab, transform=None):
+    def __init__(
+        self, data_dir: Path, vocab: Vocab, transform=None, labels_file: str = "labels.tsv"
+    ):
         self.data_dir = Path(data_dir)
         self.vocab = vocab
         self.transform = transform
-        self.samples: list[tuple[str, str]] = self._load_labels(self.data_dir / "labels.tsv")
+        # Lets a split dir hold several label files over the same images
+        # (e.g. hme100k_test/{labels,labels_easy,labels_medium,labels_hard}.tsv)
+        # without duplicating PNGs per subset.
+        self.samples: list[tuple[str, str]] = self._load_labels(self.data_dir / labels_file)
 
     @staticmethod
     def _load_labels(labels_path: Path) -> list[tuple[str, str]]:
@@ -81,6 +89,65 @@ class HMEDataset(Dataset):
     def __getitem__(self, idx: int):
         filename, latex = self.samples[idx]
         image = Image.open(self.data_dir / filename).convert("L")
+        if self.transform is not None:
+            image = self.transform(image)
+        token_ids = self.vocab.encode(latex)
+        return image, token_ids
+
+
+class StrokeVariationDataset(Dataset):
+    """CROHME ink, re-rendered on the fly with synthetic "photographic"
+    variation (see data/variations.py), for the pretrain stage of the
+    CROHME -> HME100K transfer experiment (plan doc, Stage 3).
+
+    Same `__getitem__` contract as `HMEDataset` (-> (image_tensor,
+    token_ids)), so `collate_batch` and `loaders.make_loader` need no
+    further changes once a dataset of this type is constructed.
+
+    Two requirements that aren't obvious from the contract alone:
+
+    - `.samples` exposes `(id, latex)` pairs, parallel to `HMEDataset`,
+      because `loaders.label_lengths` and `train.check_label_lengths` read
+      `dataset.samples` at startup.
+    - Seeding is derived from `(epoch, idx)` via `set_epoch`, not from
+      worker-local state, so that `persistent_workers=True` (loaders.py)
+      still gives every epoch a genuinely different draw: the worker pool
+      is never torn down between epochs, so anything seeded once at worker
+      start would repeat the same variation forever.
+    """
+
+    def __init__(
+        self,
+        cache: StrokeCache,
+        vocab: Vocab,
+        variation: VariationConfig,
+        transform=None,
+        seed: int = 0,
+    ):
+        self.cache = cache
+        self.vocab = vocab
+        self.variation = variation
+        self.transform = transform
+        self.seed = seed
+        self.epoch = 0
+        self.samples: list[tuple[str, str]] = cache.samples
+
+    def set_epoch(self, epoch: int) -> None:
+        """Call once per epoch (e.g. from the train loop) so every epoch's
+        draw of variation parameters differs, reproducibly."""
+        self.epoch = epoch
+
+    def __len__(self) -> int:
+        return len(self.cache)
+
+    def __getitem__(self, idx: int):
+        strokes, latex = self.cache[idx]
+        # Deterministic in (seed, epoch, idx) -- NOT in worker-local state,
+        # so persistent_workers (which keeps a worker process, and whatever
+        # it has mutated, alive across epochs) can't make this dataset
+        # synchronize to one fixed draw per sample.
+        rng = np.random.default_rng((self.seed, self.epoch, idx))
+        image = render_variant(strokes, self.variation, rng)
         if self.transform is not None:
             image = self.transform(image)
         token_ids = self.vocab.encode(latex)

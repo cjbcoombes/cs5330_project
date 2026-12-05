@@ -10,7 +10,16 @@ from pathlib import Path
 
 import pytest
 
-from hmer_latex.data.vocab import EOS, PAD, SOS, SOS_R2L, UNK, Vocab, tokenize_latex
+from hmer_latex.data.vocab import (
+    EOS,
+    PAD,
+    SOS,
+    SOS_R2L,
+    UNK,
+    Vocab,
+    is_corrupt_label,
+    tokenize_latex,
+)
 
 
 @pytest.mark.parametrize(
@@ -74,6 +83,115 @@ def test_stray_mid_string_dollar_is_dropped():
 
 def test_tokenize_is_idempotent():
     once = tokenize_latex("$f=Ce^{\\frac{1}{\\theta}}$")
+    assert tokenize_latex(once) == once
+
+
+# -- Stage 1.5: CROHME <-> HME100K label canonicalization --
+#
+# Rules A (delete), B (unwrap), C (rewrite) applied inside tokenize_latex;
+# rule D (corrupt-expression drop) is the separate `is_corrupt_label`
+# predicate -- see the plan doc's Stage 1.5 section for the full tables.
+
+
+@pytest.mark.parametrize("deleted", ["\\left", "\\right", "\\Big", "\\Bigg"])
+def test_zero_ink_layout_commands_are_deleted(deleted):
+    """A. \\left/\\right/\\Big/\\Bigg carry no ink of their own; the
+    delimiter/content token that follows survives untouched."""
+    assert tokenize_latex(f"{deleted} ( x ) {deleted}") == "( x )"
+
+
+def test_left_right_paren_example():
+    assert tokenize_latex("\\left ( x \\right )") == "( x )"
+
+
+def test_left_right_vert_rewrites_to_vert():
+    """\\left |/\\right | combines rule A (delete \\left/\\right) with rule C
+    (| -> \\vert)."""
+    assert tokenize_latex("\\left | x \\right |") == "\\vert x \\vert"
+
+
+@pytest.mark.parametrize("cmd", ["\\mbox", "\\mathrm"])
+def test_unwrap_single_token(cmd):
+    """B. CMD { ... } -> ... for a single-token wrapped content (92% of the
+    real occurrences)."""
+    assert tokenize_latex(f"a + {cmd}{{x}} + b") == "a + x + b"
+
+
+@pytest.mark.parametrize("cmd", ["\\mbox", "\\mathrm"])
+def test_unwrap_multi_token(cmd):
+    assert tokenize_latex(f"{cmd}{{ab c}}") == "a b c"
+
+
+def test_unwrap_handles_nesting():
+    """Brace matching must track depth, not just the first closing brace."""
+    assert tokenize_latex("\\mbox{a{b}c}") == "a { b } c"
+
+
+@pytest.mark.parametrize("cmd", ["\\mbox", "\\mathrm"])
+def test_bare_unwrap_command_without_brace_just_drops_the_token(cmd):
+    """The 22 occurrences not followed by '{' drop only the bare command."""
+    assert tokenize_latex(f"a {cmd} b") == "a b"
+
+
+@pytest.mark.parametrize(
+    "raw,expected_token",
+    [
+        ("\\lt", "<"),
+        ("\\gt", ">"),
+        ("|", "\\vert"),
+        ("'", "\\prime"),
+        ("\\to", "\\rightarrow"),
+        ("\\ldots", "\\cdots"),
+        ("\\dots", "\\cdots"),
+        ("\\lbrack", "["),
+        ("\\rbrack", "]"),
+        ("\\geqslant", "\\geq"),
+        ("\\mid", "\\vert"),
+    ],
+)
+def test_rewrite_pairs(raw, expected_token):
+    """C. Each of the 11 variant spellings normalizes to its one canonical
+    form, bidirectionally (CROHME-only and HME100K-only sources alike)."""
+    assert tokenize_latex(f"a {raw} b") == f"a {expected_token} b"
+
+
+def test_parallel_is_not_merged_into_vert():
+    """\\parallel (‖) is a distinct glyph from |/\\vert and must survive
+    untouched -- it is deliberately excluded from the rewrite table."""
+    assert tokenize_latex("a \\parallel b") == "a \\parallel b"
+
+
+@pytest.mark.parametrize(
+    "corrupt_token", ["\\gtM", "\\gtp", "\\ltN", "\\ltl", "\\ltq", "\\vtop", "\\hbox"]
+)
+def test_is_corrupt_label_detects_each_marker(corrupt_token):
+    assert is_corrupt_label(tokenize_latex(f"a {corrupt_token} b"))
+
+
+def test_is_corrupt_label_detects_bare_trailing_backslash():
+    """A lone backslash with nothing recognizable after it (not "\\ ",
+    which is the zero-ink spacing command and is dropped, not flagged)."""
+    assert is_corrupt_label(tokenize_latex("a \\"))
+
+
+def test_is_corrupt_label_false_on_clean_label():
+    assert not is_corrupt_label(tokenize_latex("x ^ { 2 } + 1"))
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "\\left ( x \\right )",
+        "\\mbox{abc}",
+        "a \\lt b \\gt c",
+        "\\left | $\\frac{a}{b} \\right |",
+    ],
+)
+def test_stage_1_5_normalization_is_idempotent(raw):
+    """Normalization must not need a second pass -- no rewrite *target* is
+    also a rewrite *source*, and deleted/unwrapped command tokens no longer
+    appear in the output."""
+    once = tokenize_latex(raw)
     assert tokenize_latex(once) == once
 
 

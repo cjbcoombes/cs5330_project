@@ -59,16 +59,29 @@ def test_degenerate_stroke_renders_ink():
 
 def test_render_dataset_writes_pngs_and_labels(tmp_path, inkml_file):
     out = tmp_path / "out"
-    written, skipped = render_dataset([inkml_file.parent], out, show_progress=False)
-    assert (written, skipped) == (1, 0)
+    written, skipped, corrupt = render_dataset([inkml_file.parent], out, show_progress=False)
+    assert (written, skipped, corrupt) == (1, 0, 0)
     assert (out / "sample.png").exists()
     assert (out / "labels.tsv").read_text().strip() == "sample.png\tx ^ { 2 }"
 
 
 def test_render_dataset_skips_unparseable(tmp_path, inkml_file):
     (inkml_file.parent / "broken.inkml").write_text("<ink>not closed")
-    written, skipped = render_dataset([inkml_file.parent], tmp_path / "out", show_progress=False)
-    assert (written, skipped) == (1, 1)
+    written, skipped, corrupt = render_dataset(
+        [inkml_file.parent], tmp_path / "out", show_progress=False
+    )
+    assert (written, skipped, corrupt) == (1, 1, 0)
+
+
+def test_render_dataset_drops_corrupt_labels(tmp_path, inkml_file):
+    """A label containing a corrupt-annotation marker (vocab.CORRUPT_TOKENS)
+    is dropped and counted separately from ordinary skips."""
+    corrupt_inkml = inkml_file.parent / "corrupt.inkml"
+    corrupt_inkml.write_text(INKML.replace("$x^{2}$", "$x^{2}\\gtM$"))
+    written, skipped, corrupt = render_dataset(
+        [inkml_file.parent], tmp_path / "out", show_progress=False
+    )
+    assert (written, skipped, corrupt) == (1, 1, 1)
 
 
 # --- one canvas per expression; padding happens at batch time ---

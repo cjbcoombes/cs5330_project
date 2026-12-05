@@ -96,6 +96,17 @@ def main() -> None:
     parser.add_argument("--max-width", type=int, default=512, help="width cap")
     parser.add_argument("--stroke-width", type=int, default=3)
     parser.add_argument("--tiny-size", type=int, default=64)
+    parser.add_argument(
+        "--force-vocab",
+        action="store_true",
+        help=(
+            "Overwrite an existing vocab.json that disagrees with the freshly "
+            "built vocab, instead of refusing. Use this only when the "
+            "disagreement is an intentional labeling-rule change (e.g. Stage "
+            "1.5 canonicalization) and every checkpoint built on the old "
+            "vocab is known-expendable -- it is otherwise silently corrupting."
+        ),
+    )
     args = parser.parse_args()
 
     missing = [d for s in args.splits for d in SPLITS[s] if not d.is_dir()]
@@ -112,7 +123,7 @@ def main() -> None:
         stroke_width=args.stroke_width,
     )
 
-    counts: dict[str, tuple[int, int]] = {}
+    counts: dict[str, tuple[int, int, int]] = {}
     for split in args.splits:
         out_dir = PROCESSED_DIR / f"crohme_{split}"
         counts[split] = render_dataset(SPLITS[split], out_dir, **render_kwargs)
@@ -130,11 +141,22 @@ def main() -> None:
         if vocab_path.exists():
             existing = Vocab.load(vocab_path)
             if existing.itos != vocab.itos:
-                raise SystemExit(
-                    f"{vocab_path} disagrees with the vocab built from "
-                    f"{train_dir} ({len(existing)} vs {len(vocab)} tokens). "
-                    f"Delete it to rebuild, and retrain anything that used it."
-                )
+                if args.force_vocab:
+                    print(
+                        f"  --force-vocab: overwriting {vocab_path} "
+                        f"({len(existing)} -> {len(vocab)} tokens); "
+                        f"every existing checkpoint is now undecodable."
+                    )
+                    vocab.save(vocab_path)
+                else:
+                    raise SystemExit(
+                        f"{vocab_path} disagrees with the vocab built from "
+                        f"{train_dir} ({len(existing)} vs {len(vocab)} tokens). "
+                        f"Pass --force-vocab to overwrite (only if this "
+                        f"disagreement is intentional and every checkpoint "
+                        f"built on the old vocab is expendable), or delete it "
+                        f"to rebuild, and retrain anything that used it."
+                    )
         else:
             vocab.save(vocab_path)
 
@@ -144,9 +166,12 @@ def main() -> None:
 
     canvas = f"ink height {args.target_height}, max width {args.max_width}"
     print(f"\n{'=' * 58}\nprepare_data summary  ({canvas})\n{'=' * 58}")
-    for split, (written, skipped) in counts.items():
+    for split, (written, skipped, corrupt) in counts.items():
         name = f"crohme_{split}"
-        print(f"  {name:<20} {written:>6} rendered   {skipped:>4} skipped")
+        print(
+            f"  {name:<20} {written:>6} rendered   {skipped:>4} skipped"
+            f"   ({corrupt} corrupt)"
+        )
     if n_tiny:
         print(f"  {'crohme_tiny':<20} {n_tiny:>6} copied from train")
     if vocab is not None:

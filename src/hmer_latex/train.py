@@ -25,7 +25,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
@@ -38,7 +38,15 @@ from hmer_latex.data.loaders import (
     val_loader,
 )
 from hmer_latex.data.vocab import PAD, Vocab
-from hmer_latex.eval import amp_ctx, amp_dtype, build_model, evaluate, format_metrics, load_for_inference
+from hmer_latex.eval import (
+    _VOCAB_SIZED_KEY,
+    amp_ctx,
+    amp_dtype,
+    build_model,
+    evaluate,
+    format_metrics,
+    load_for_inference,
+)
 
 
 def pick_device(requested: str = "auto") -> torch.device:
@@ -102,6 +110,38 @@ def save_checkpoint(
         },
         path,
     )
+
+
+def load_init_weights(path: str, model: torch.nn.Module, vocab: Vocab, device: torch.device) -> None:
+    """Load only `blob["model"]` from `path` into `model`, in place.
+
+    This is `train.init_from`: a *finetune* init, not `--resume`. Unlike
+    `--resume` (which also restores optimizer/scheduler/epoch, so resuming a
+    finished pretrain lands on a cosine-annealed LR of ~0), this is meant to
+    start a fresh run -- fresh optimizer, scheduler, scaler, start_epoch=0 --
+    from another run's weights.
+
+    Hard-fails if the checkpoint's vocab size (read off
+    `eval._VOCAB_SIZED_KEY`, the same key `load_for_inference` inspects)
+    disagrees with `len(vocab)`, rather than silently degrading the way
+    `load_for_inference` does for plain inference loading -- a silent
+    mismatch here would quietly scramble every token id for the rest of
+    training.
+    """
+    blob = torch.load(path, map_location=device, weights_only=False)
+    state = blob["model"]
+    vocab_size = len(vocab)
+    if _VOCAB_SIZED_KEY in state:
+        ckpt_vocab_size = state[_VOCAB_SIZED_KEY].shape[0]
+        if ckpt_vocab_size != vocab_size:
+            raise SystemExit(
+                f"train.init_from='{path}' was trained with a "
+                f"{ckpt_vocab_size}-token vocab, but the current vocab has "
+                f"{vocab_size} tokens. Loading anyway would silently scramble "
+                "every token id -- use a checkpoint trained on the same "
+                "vocab, or rebuild the vocab to match."
+            )
+    model.load_state_dict(state)
 
 
 def check_label_lengths(loader: DataLoader, max_seq_len: int) -> None:
@@ -339,6 +379,14 @@ def score_best_checkpoint(
 
 
 def train(config: ExperimentConfig, resume_path: str | None = None) -> None:
+    if resume_path is not None and config.train.init_from:
+        raise SystemExit(
+            "--resume and train.init_from are mutually exclusive: --resume "
+            "continues *this* run (restores optimizer/scheduler/epoch too), "
+            "while init_from starts a fresh run from another run's weights. "
+            "Pick one."
+        )
+
     set_seed(config.train.seed)
     device = pick_device(config.train.device)
     print(f"Training on device: {device}")
@@ -369,6 +417,10 @@ def train(config: ExperimentConfig, resume_path: str | None = None) -> None:
     )
     print(f"Total parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.2f}M")
 
+    if config.train.init_from:
+        print(f"Initializing weights from '{config.train.init_from}' (fresh optimizer/scheduler, epoch 0)")
+        load_init_weights(config.train.init_from, model, vocab, device)
+
     num_epochs = config.train.epochs
     total_steps = max(num_epochs * len(train_dl), 1)
     opt = torch.optim.AdamW(
@@ -386,6 +438,8 @@ def train(config: ExperimentConfig, resume_path: str | None = None) -> None:
     ckpt_dir = Path(config.train.checkpoint_dir) / config.train.run_name
     writer = SummaryWriter(log_dir=Path(config.train.log_dir) / config.train.run_name)
     writer.add_text("config", f"```\n{config}\n```")
+    if config.train.init_from:
+        writer.add_text("init_from", config.train.init_from)
     print(f"Logging to '{writer.log_dir}', checkpointing to '{ckpt_dir}'")
 
     start_epoch = 0
@@ -411,6 +465,18 @@ def train(config: ExperimentConfig, resume_path: str | None = None) -> None:
         )
 
     for epoch_i in range(start_epoch, num_epochs):
+        # StrokeVariationDataset reseeds its per-sample RNG from (epoch,
+        # index) so epochs genuinely differ under on-the-fly rendering (see
+        # the plan doc's Stage 3). Guarded by hasattr so this lands
+        # independently of that dataset existing yet, and unwrapped through
+        # Subset (train_limit wraps the dataset in one) since set_epoch
+        # lives on the underlying dataset, not the Subset view.
+        epoch_target = train_dl.dataset
+        if isinstance(epoch_target, Subset):
+            epoch_target = epoch_target.dataset
+        if hasattr(epoch_target, "set_epoch"):
+            epoch_target.set_epoch(epoch_i)
+
         step, epoch_loss, epoch_acc = train_one_epoch(
             model, train_dl, opt, lr_sched, scaler, ce_loss, pad_id, device, writer,
             step, desc=f"epoch {epoch_i + 1}/{num_epochs}",

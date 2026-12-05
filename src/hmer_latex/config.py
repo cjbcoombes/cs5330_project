@@ -35,6 +35,15 @@ class DataConfig:
     batch_size: int = 16
     num_workers: int = 0
 
+    # -- CROHME -> HME100K transfer experiment (see the plan doc) --
+    train_source: str = "images"  # "images" (HMEDataset) | "strokes" (StrokeVariationDataset)
+    variation_level: str = "none"  # "none" | "small" | "large"; see data/variations.py
+    stroke_cache: str = "data/processed/crohme_strokes_train.npz"
+    train_limit: int = 0  # 0 = use all; else a seeded random subsample (train_limit_seed)
+    train_limit_seed: int = 1234  # fixed, independent of train.seed, so every arm sees the same subsample
+    labels_file: str = "labels.tsv"  # which labels.tsv variant a split dir serves (e.g. labels_hard.tsv)
+    photo_mode: str = "stretch"  # "stretch" | "sauvola"; see data/preprocess_photo.py
+
 
 @dataclass
 class ModelConfig:
@@ -79,6 +88,12 @@ class TrainConfig:
     # pass in train.py::score_best_checkpoint.
     bidirectional: bool = False
     beam_width: int = 1  # 1 == greedy
+
+    # Finetune-init: load only blob["model"] from this checkpoint, with a
+    # fresh optimizer/scheduler/start_epoch (unlike --resume, which restores
+    # all of those too -- see the plan doc's "Two sharp constraints"). Empty
+    # means ordinary from-scratch training.
+    init_from: str = ""
 
 
 @dataclass
@@ -274,5 +289,187 @@ PRESETS: dict[str, dict] = {
         "train.warmup_steps": 64,
         "train.epochs": 60,
         "train.run_name": "bttr_run1",
+    },
+    # --- CROHME -> HME100K transfer experiment (see the plan doc). Four
+    # arms that differ only in pretrain initialization, with an identical
+    # finetune phase. All seven presets below use the union vocab (187
+    # tokens after Stage 1.5 canonicalization -- verify against
+    # data/processed/vocab_union.json before relying on this number) rather
+    # than data/processed/vocab.json, since the finetune target (HME100K)
+    # uses tokens CROHME-only vocab doesn't have. Presets don't compose, so
+    # architecture settings are duplicated per the existing convention
+    # (identical to densenet_bttr/bttr_run1). ---
+    #
+    # Pretrain presets: CROHME stroke-rendered images, on-the-fly variation
+    # per data/variations.py. 12017 crohme_train samples at batch_size=256
+    # -> ~47 batches/epoch, so lr/warmup_steps are carried over unchanged
+    # from bttr_run1 (same batch size, same effective dataset size).
+    "xfer_pre_plain": {
+        "data.vocab_path": "data/processed/vocab_union.json",
+        "data.train_source": "strokes",
+        "data.stroke_cache": "data/processed/crohme_strokes_train.npz",
+        "data.variation_level": "none",
+        "data.val_dir": "data/processed/crohme_val",
+        "data.test_dir": "data/processed/crohme_test",
+        "data.batch_size": 256,
+        "data.num_workers": 8,
+        "model.growth_rate": 24,
+        "model.encoder_layers": 16,
+        "model.d_model": 256,
+        "model.nhead": 8,
+        "model.num_decoder_layers": 3,
+        "model.dim_feedforward": 1024,
+        "model.dropout": 0.3,
+        "train.lr": 8.5e-4,
+        "train.warmup_steps": 64,
+        "train.epochs": 60,
+        "train.run_name": "xfer_pre_plain",
+    },
+    "xfer_pre_small": {
+        "data.vocab_path": "data/processed/vocab_union.json",
+        "data.train_source": "strokes",
+        "data.stroke_cache": "data/processed/crohme_strokes_train.npz",
+        "data.variation_level": "small",
+        "data.val_dir": "data/processed/crohme_val",
+        "data.test_dir": "data/processed/crohme_test",
+        "data.batch_size": 256,
+        "data.num_workers": 8,
+        "model.growth_rate": 24,
+        "model.encoder_layers": 16,
+        "model.d_model": 256,
+        "model.nhead": 8,
+        "model.num_decoder_layers": 3,
+        "model.dim_feedforward": 1024,
+        "model.dropout": 0.3,
+        "train.lr": 8.5e-4,
+        "train.warmup_steps": 64,
+        "train.epochs": 60,
+        "train.run_name": "xfer_pre_small",
+    },
+    "xfer_pre_large": {
+        "data.vocab_path": "data/processed/vocab_union.json",
+        "data.train_source": "strokes",
+        "data.stroke_cache": "data/processed/crohme_strokes_train.npz",
+        "data.variation_level": "large",
+        "data.val_dir": "data/processed/crohme_val",
+        "data.test_dir": "data/processed/crohme_test",
+        "data.batch_size": 256,
+        "data.num_workers": 8,
+        "model.growth_rate": 24,
+        "model.encoder_layers": 16,
+        "model.d_model": 256,
+        "model.nhead": 8,
+        "model.num_decoder_layers": 3,
+        "model.dim_feedforward": 1024,
+        "model.dropout": 0.3,
+        "train.lr": 8.5e-4,
+        "train.warmup_steps": 64,
+        "train.epochs": 60,
+        "train.run_name": "xfer_pre_large",
+    },
+    # Finetune presets: identical HME100K subsample (5000 of 71993 train
+    # samples, seeded by data.train_limit_seed -- independent of train.seed,
+    # so all four arms see the exact same subsample) and sizing across all
+    # four arms, differing only in train.init_from. Sizing must match
+    # exactly or the comparison is confounded: total_steps = epochs *
+    # len(train_dl), and the cosine schedule anneals to zero over it.
+    #   batch_size=64 -> 5000/64 ~= 78 batches/epoch (256 would give only 20)
+    #   epochs=100 -> ~7.8k total steps
+    #   lr = 3e-4 * sqrt(64/32) ~= 4.2e-4 (bttr_run1's batch-size scaling rule)
+    #   warmup_steps=100 ~= 1.3 epochs, matching densenet_bttr's warmup
+    #     fraction of an epoch's batches
+    # Re-derive epochs/lr/warmup from a measured epoch time before relying
+    # on these -- they're placeholders, exactly as bttr_run1's were.
+    "xfer_ft_scratch": {
+        "data.vocab_path": "data/processed/vocab_union.json",
+        "data.train_source": "images",
+        "data.train_dir": "data/processed/hme100k_train",
+        "data.val_dir": "data/processed/hme100k_val",
+        "data.test_dir": "data/processed/hme100k_test",
+        "data.train_limit": 5000,
+        "data.augment": True,
+        "data.batch_size": 64,
+        "data.num_workers": 8,
+        "model.growth_rate": 24,
+        "model.encoder_layers": 16,
+        "model.d_model": 256,
+        "model.nhead": 8,
+        "model.num_decoder_layers": 3,
+        "model.dim_feedforward": 1024,
+        "model.dropout": 0.3,
+        "train.lr": 4.2e-4,
+        "train.warmup_steps": 100,
+        "train.epochs": 100,
+        "train.init_from": "",
+        "train.run_name": "xfer_ft_scratch",
+    },
+    "xfer_ft_plain": {
+        "data.vocab_path": "data/processed/vocab_union.json",
+        "data.train_source": "images",
+        "data.train_dir": "data/processed/hme100k_train",
+        "data.val_dir": "data/processed/hme100k_val",
+        "data.test_dir": "data/processed/hme100k_test",
+        "data.train_limit": 5000,
+        "data.augment": True,
+        "data.batch_size": 64,
+        "data.num_workers": 8,
+        "model.growth_rate": 24,
+        "model.encoder_layers": 16,
+        "model.d_model": 256,
+        "model.nhead": 8,
+        "model.num_decoder_layers": 3,
+        "model.dim_feedforward": 1024,
+        "model.dropout": 0.3,
+        "train.lr": 4.2e-4,
+        "train.warmup_steps": 100,
+        "train.epochs": 100,
+        "train.init_from": "checkpoints/xfer_pre_plain/best.pt",
+        "train.run_name": "xfer_ft_plain",
+    },
+    "xfer_ft_small": {
+        "data.vocab_path": "data/processed/vocab_union.json",
+        "data.train_source": "images",
+        "data.train_dir": "data/processed/hme100k_train",
+        "data.val_dir": "data/processed/hme100k_val",
+        "data.test_dir": "data/processed/hme100k_test",
+        "data.train_limit": 5000,
+        "data.augment": True,
+        "data.batch_size": 64,
+        "data.num_workers": 8,
+        "model.growth_rate": 24,
+        "model.encoder_layers": 16,
+        "model.d_model": 256,
+        "model.nhead": 8,
+        "model.num_decoder_layers": 3,
+        "model.dim_feedforward": 1024,
+        "model.dropout": 0.3,
+        "train.lr": 4.2e-4,
+        "train.warmup_steps": 100,
+        "train.epochs": 100,
+        "train.init_from": "checkpoints/xfer_pre_small/best.pt",
+        "train.run_name": "xfer_ft_small",
+    },
+    "xfer_ft_large": {
+        "data.vocab_path": "data/processed/vocab_union.json",
+        "data.train_source": "images",
+        "data.train_dir": "data/processed/hme100k_train",
+        "data.val_dir": "data/processed/hme100k_val",
+        "data.test_dir": "data/processed/hme100k_test",
+        "data.train_limit": 5000,
+        "data.augment": True,
+        "data.batch_size": 64,
+        "data.num_workers": 8,
+        "model.growth_rate": 24,
+        "model.encoder_layers": 16,
+        "model.d_model": 256,
+        "model.nhead": 8,
+        "model.num_decoder_layers": 3,
+        "model.dim_feedforward": 1024,
+        "model.dropout": 0.3,
+        "train.lr": 4.2e-4,
+        "train.warmup_steps": 100,
+        "train.epochs": 100,
+        "train.init_from": "checkpoints/xfer_pre_large/best.pt",
+        "train.run_name": "xfer_ft_large",
     },
 }

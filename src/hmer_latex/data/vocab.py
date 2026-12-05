@@ -40,13 +40,85 @@ _ZERO_INK_TOKENS = frozenset(
     {"\\ ", "\\!", "\\,", "\\;", "\\:", "\\>", "\\quad", "\\qquad", "\\thinspace"}
 )
 
+# -- CROHME <-> HME100K label canonicalization (Stage 1.5, see the plan doc) --
+#
+# The two corpora annotate *identical ink* with different tokens: 21.9% of
+# CROHME train expressions contain a token HME100K never uses (0% the other
+# way). Left alone, a CROHME-pretrained model learns to emit tokens the
+# finetune target never shows it, and finetuning spends capacity unlearning
+# them. Normalizing here -- not in the loader -- bakes the fix into
+# labels.tsv on disk, which is the single artifact the vocab, the loader, the
+# viz ground-truth display, and `eval` references all read.
+#
+# This is bidirectional canonicalization, not a CROHME-only patch: HME100K
+# has its own variant spellings too (`\geqslant` 33 vs `\geq` 531; `\mid` 6
+# vs `\vert` 3140 occurrences).
+
+# A. Delete -- zero-ink layout commands; the delimiter/content token that
+# follows survives. Verified safe: `\left`/`\right` are always followed by a
+# real delimiter in the corpus (`(` 766, `[` 150, `|` 25, `\{` 1 times) --
+# there is no bare `\left.`. Counts: \left 942, \right 942, \Big 34, \Bigg 168.
+#
+# Deliberately accepted loss: deleting \Big/\Bigg discards delimiter-size
+# information for 84 expressions.
+_DELETE_TOKENS = frozenset({"\\left", "\\right", "\\Big", "\\Bigg"})
+
+# B. Unwrap CMD { ... } -> ... . 1,890 of 1,912 occurrences (\mbox 1847,
+# \mathrm 65) are brace-balanced, 92% wrapping a single token; the 22 not
+# followed by "{" just drop the bare command token.
+_UNWRAP_COMMANDS = frozenset({"\\mbox", "\\mathrm"})
+
+# C. Rewrite to one canonical spelling. Not merged: `\parallel` (‖, 2
+# occurrences) is a distinct glyph from `|`/`\vert` and is left alone.
+#
+# Deliberately accepted loss: \ldots -> \cdots merges baseline and centered
+# dots, which CROHME genuinely distinguishes (181 vs 154 occurrences);
+# HME100K only ever writes \cdots.
+_REWRITE_TOKENS = {
+    "\\lt": "<",  # CROHME 126, HME100K 0
+    "\\gt": ">",  # CROHME 67, HME100K 0
+    "|": "\\vert",  # CROHME 658, HME100K 0
+    "'": "\\prime",  # CROHME 20, HME100K 0
+    "\\to": "\\rightarrow",  # CROHME 154, HME100K 0
+    "\\ldots": "\\cdots",  # CROHME 181, HME100K 0
+    "\\dots": "\\cdots",  # CROHME 1, HME100K 0
+    "\\lbrack": "[",  # CROHME 8, HME100K 0
+    "\\rbrack": "]",  # CROHME 8, HME100K 0
+    "\\geqslant": "\\geq",  # CROHME 0, HME100K 33
+    "\\mid": "\\vert",  # CROHME 0, HME100K 6
+}
+
+# D. Corrupt-expression markers -- mangled ground truth (e.g. "u _ n \gtM";
+# "\frac { a \vtop { \hbox { \sqrt { } } \hbox { 3 } } } { 4 }"). 7 CROHME
+# expressions contain one of these. This can't live inside `tokenize_latex`
+# (which returns a string, not a drop/keep decision) -- see
+# `is_corrupt_label` below, called from both prep paths.
+CORRUPT_TOKENS = frozenset({"\\gtM", "\\gtp", "\\ltN", "\\ltl", "\\ltq", "\\vtop", "\\hbox", "\\"})
+
+
+def is_corrupt_label(tokenized: str) -> bool:
+    """True if a (already-tokenized) label contains a corrupt-annotation
+    marker token and should be dropped from the dataset entirely -- see
+    CORRUPT_TOKENS. Call this from every prep path (render_inkml.render_dataset,
+    scripts/prepare_hme100k.py), after tokenize_latex, before writing the row."""
+    return not CORRUPT_TOKENS.isdisjoint(tokenized.split())
+
 
 def tokenize_latex(raw: str) -> str:
     """CROHME ground-truth string -> canonical space-joined token string.
 
     CROHME truth annotations are not consistently formatted: some are wrapped
     in "$...$", some are already space-separated, most are not. This maps all
-    of them onto one canonical form that `Vocab` can split on whitespace.
+    of them onto one canonical form that `Vocab` can split on whitespace, and
+    additionally normalizes CROHME and HME100K's divergent spellings for the
+    same ink onto one canonical token (see the module-level comment above
+    _DELETE_TOKENS for why this lives here and not in the loader).
+
+    Order: tokenize -> drop zero-ink spacing tokens -> delete zero-ink layout
+    tokens (A) -> unwrap \\mbox/\\mathrm (B) -> rewrite variant spellings to
+    their canonical form (C) -> join. Corrupt-expression dropping (D) is a
+    separate predicate, `is_corrupt_label`, because this function returns a
+    string and can't signal "discard this sample."
 
     Three things here are load-bearing and verified against the corpus:
 
@@ -59,10 +131,48 @@ def tokenize_latex(raw: str) -> str:
     - Every "$" is dropped, not just leading/trailing ones, because a handful
       of labels carry a stray "$" mid-string.
 
-    Idempotent: tokenizing already-tokenized output is a no-op.
+    Idempotent: tokenizing already-tokenized output is a no-op. This holds
+    for the CROHME/HME100K normalization too -- no rewrite *target* is also
+    a rewrite *source*, _DELETE_TOKENS/_UNWRAP_COMMANDS no longer appear in
+    the output, and a second pass over normalized output is therefore a
+    no-op. Tested explicitly in tests/data/test_vocab.py.
     """
     tokens = _TOKEN_RE.findall(raw.replace("$", "").strip())
-    return " ".join(t for t in tokens if t not in _ZERO_INK_TOKENS)
+    tokens = [t for t in tokens if t not in _ZERO_INK_TOKENS]
+    tokens = [t for t in tokens if t not in _DELETE_TOKENS]
+    tokens = _unwrap_commands(tokens)
+    tokens = [_REWRITE_TOKENS.get(t, t) for t in tokens]
+    return " ".join(tokens)
+
+
+def _unwrap_commands(tokens: list[str]) -> list[str]:
+    """Replace `CMD { ... }` with `...` for every CMD in _UNWRAP_COMMANDS,
+    brace-matched so nested/multi-token contents survive intact. A CMD not
+    immediately followed by "{" just has the command token dropped (the 22
+    bare-command cases)."""
+    out: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok in _UNWRAP_COMMANDS and i + 1 < n and tokens[i + 1] == "{":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if tokens[j] == "{":
+                    depth += 1
+                elif tokens[j] == "}":
+                    depth -= 1
+                j += 1
+            # tokens[i+2 : j-1] is the content between the matched braces.
+            out.extend(tokens[i + 2 : j - 1])
+            i = j
+        elif tok in _UNWRAP_COMMANDS:
+            i += 1  # bare command, no following "{": just drop it
+        else:
+            out.append(tok)
+            i += 1
+    return out
 
 
 class Vocab:

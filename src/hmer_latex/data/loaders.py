@@ -10,6 +10,7 @@ model, and one that shuffles silently misaligns predictions from labels.
 
 from __future__ import annotations
 
+import random
 from functools import partial
 from pathlib import Path
 
@@ -19,10 +20,13 @@ from torch.utils.data import DataLoader, Subset
 from hmer_latex.config import ExperimentConfig
 from hmer_latex.data.datasets import (
     HMEDataset,
+    StrokeVariationDataset,
     collate_batch,
     default_transform,
     train_transform,
 )
+from hmer_latex.data.stroke_cache import StrokeCache
+from hmer_latex.data.variations import LEVELS
 from hmer_latex.data.vocab import EOS, PAD, SOS, SOS_R2L, Vocab
 
 
@@ -34,6 +38,8 @@ def make_loader(
     augment: bool = False,
     limit: int | None = None,
     bidirectional: bool = False,
+    labels_file: str = "labels.tsv",
+    is_train: bool = False,
 ) -> DataLoader:
     """One split -> a DataLoader of 5-tuples, or 8-tuples if `bidirectional`
     (see datasets.collate_batch).
@@ -42,14 +48,42 @@ def make_loader(
     greedy-decoding the whole val split every epoch costs more than the
     epoch itself. The *first* N rather than a random N so the number is
     comparable across epochs and across runs.
+
+    `labels_file` lets one directory serve several label subsets over the
+    same images, e.g. hme100k_test's easy/medium/hard breakdown.
+
+    `is_train` gates two train-only behaviors, both driven by `config.data`
+    rather than by extra positional args, so `train_loader` below is the
+    only caller that needs to pass it:
+
+    - `train_source == "strokes"` builds a `StrokeVariationDataset` over
+      `config.data.stroke_cache` (rendering `config.data.variation_level`
+      variants on the fly) instead of an `HMEDataset` over `data_dir`.
+    - `train_limit > 0` takes a *seeded random* subsample of size
+      `train_limit`, seeded from `train_limit_seed` -- deliberately not
+      `train.seed`, so every experiment arm sees the identical subsample
+      regardless of its own training-seed. This is independent of (and
+      composed after) `limit` above, which stays first-N for the val
+      estimate's epoch-to-epoch comparability.
     """
-    dataset = HMEDataset(
-        data_dir=data_dir,
-        vocab=vocab,
-        transform=train_transform() if augment else default_transform(),
-    )
+    transform = train_transform() if augment else default_transform()
+    if is_train and config.data.train_source == "strokes":
+        cache = StrokeCache(config.data.stroke_cache)
+        dataset = StrokeVariationDataset(
+            cache, vocab, LEVELS[config.data.variation_level], transform=transform
+        )
+    else:
+        dataset = HMEDataset(
+            data_dir=data_dir, vocab=vocab, transform=transform, labels_file=labels_file
+        )
+
     if limit is not None and limit < len(dataset):
         dataset = Subset(dataset, range(limit))
+
+    if is_train and config.data.train_limit > 0 and config.data.train_limit < len(dataset):
+        rng = random.Random(config.data.train_limit_seed)
+        indices = sorted(rng.sample(range(len(dataset)), config.data.train_limit))
+        dataset = Subset(dataset, indices)
 
     # functools.partial rather than a closure: DataLoader workers are spawned
     # on macOS, so collate_fn has to be picklable.
@@ -87,6 +121,7 @@ def train_loader(config: ExperimentConfig, vocab: Vocab) -> DataLoader:
         shuffle=True,
         augment=config.data.augment,
         bidirectional=config.train.bidirectional,
+        is_train=True,
     )
 
 
