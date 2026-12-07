@@ -39,6 +39,7 @@ so `render_variant(strokes, LEVELS["none"], rng)` is bit-identical to
 from __future__ import annotations
 
 import io
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -126,6 +127,329 @@ LEVELS: dict[str, VariationConfig] = {
         jpeg_quality=(40, 90),
     ),
 }
+
+
+# -- UI knob spec -------------------------------------------------------
+#
+# One entry per slider the viz tool exposes. `group` matches the three
+# groups named in the module docstring, so the frontend can section the
+# panel without hardcoding anything VariationConfig doesn't already know.
+# min/max are deliberately wider than LEVELS["large"] (which is tuned for
+# *training* realism) so a human dragging a slider in the viz can push
+# past the training distribution to see where a model breaks.
+#
+# Two knobs are not a 1:1 VariationConfig field:
+# - `truncate_frac_max` is the upper end of `truncate_frac`'s range; the
+#   lower end is fixed at 0.0 (a UI slider for "upper bound of a range
+#   whose lower bound is always 0" is simpler than two sliders for a knob
+#   that's a no-op unless truncate_prob > 0 anyway).
+# - `jpeg_quality` is a single 0..100 slider where 0 means "off" (maps to
+#   VariationConfig.jpeg_quality=None, skipping the round-trip entirely)
+#   and 1..100 maps to the degenerate range (v, v). This is the one knob
+#   whose UI value is not its config value -- see config_from_values.
+#
+# `warp_grid` is intentionally absent: both LEVELS entries fix it at 4,
+# and it's a field-resolution knob, not a realism one.
+KNOB_SPEC: tuple[dict, ...] = (
+    # -- geometry (stroke-space, before rasterizing) --
+    {
+        "name": "rotation_deg",
+        "label": "Rotation (deg)",
+        "group": "geometry",
+        "min": -20.0,
+        "max": 20.0,
+        "step": 1.0,
+        "none_value": 0.0,
+    },
+    {
+        "name": "shear_deg",
+        "label": "Shear (deg)",
+        "group": "geometry",
+        "min": -16.0,
+        "max": 16.0,
+        "step": 1.0,
+        "none_value": 0.0,
+    },
+    {
+        "name": "aspect_scale",
+        "label": "Aspect scale",
+        "group": "geometry",
+        "min": 0.5,
+        "max": 1.5,
+        "step": 0.01,
+        "none_value": 1.0,
+    },
+    {
+        "name": "warp_amplitude",
+        "label": "Warp amplitude",
+        "group": "geometry",
+        "min": 0.0,
+        "max": 0.1,
+        "step": 0.005,
+        "none_value": 0.0,
+    },
+    {
+        "name": "stroke_jitter",
+        "label": "Stroke jitter",
+        "group": "geometry",
+        "min": 0.0,
+        "max": 0.05,
+        "step": 0.001,
+        "none_value": 0.0,
+    },
+    {
+        "name": "dropout_prob",
+        "label": "Stroke dropout prob",
+        "group": "geometry",
+        "min": 0.0,
+        "max": 0.2,
+        "step": 0.01,
+        "none_value": 0.0,
+    },
+    {
+        "name": "truncate_prob",
+        "label": "Truncation prob",
+        "group": "geometry",
+        "min": 0.0,
+        "max": 0.3,
+        "step": 0.01,
+        "none_value": 0.0,
+    },
+    {
+        # Upper end of VariationConfig.truncate_frac=(0.0, v); see the
+        # note above KNOB_SPEC.
+        "name": "truncate_frac_max",
+        "label": "Max truncation frac",
+        "group": "geometry",
+        "min": 0.0,
+        "max": 0.5,
+        "step": 0.01,
+        "none_value": 0.3,
+    },
+    # -- raster (passed straight into render_strokes) --
+    {
+        "name": "stroke_width",
+        "label": "Stroke width (px)",
+        "group": "raster",
+        "min": 1,
+        "max": 8,
+        "step": 1,
+        "none_value": 3,
+    },
+    {
+        "name": "target_height",
+        "label": "Target height (px)",
+        "group": "raster",
+        "min": 32,
+        "max": 128,
+        "step": 1,
+        "none_value": 64,
+    },
+    {
+        "name": "margin",
+        "label": "Margin (px)",
+        "group": "raster",
+        "min": 0,
+        "max": 24,
+        "step": 1,
+        "none_value": 4,
+    },
+    # -- photometric (post-raster, on the black-on-white "L" image) --
+    {
+        "name": "opacity",
+        "label": "Ink opacity",
+        "group": "photometric",
+        "min": 0.0,
+        "max": 1.0,
+        "step": 0.01,
+        "none_value": 1.0,
+    },
+    {
+        "name": "blur_radius",
+        "label": "Blur radius (px)",
+        "group": "photometric",
+        "min": 0.0,
+        "max": 3.0,
+        "step": 0.1,
+        "none_value": 0.0,
+    },
+    {
+        "name": "illumination",
+        "label": "Illumination gradient",
+        "group": "photometric",
+        "min": 0.0,
+        "max": 0.6,
+        "step": 0.01,
+        "none_value": 0.0,
+    },
+    {
+        "name": "texture_noise",
+        "label": "Texture noise",
+        "group": "photometric",
+        "min": 0.0,
+        "max": 30.0,
+        "step": 1.0,
+        "none_value": 0.0,
+    },
+    {
+        # 0 = off (-> jpeg_quality=None); 1..100 -> (v, v). See the note
+        # above KNOB_SPEC -- the one knob whose UI value isn't its config
+        # value.
+        "name": "jpeg_quality",
+        "label": "JPEG quality (0 = off)",
+        "group": "photometric",
+        "min": 0,
+        "max": 100,
+        "step": 1,
+        "none_value": 0,
+    },
+)
+
+_KNOB_BY_NAME: dict[str, dict] = {spec["name"]: spec for spec in KNOB_SPEC}
+
+# knob -> VariationConfig field whose type is an int-pair (stroke_width,
+# target_height, margin round-trip through render_strokes as ints) or the
+# jpeg sentinel (also int-valued). Everything else in KNOB_SPEC is float.
+_INT_KNOBS = frozenset({"stroke_width", "target_height", "margin", "jpeg_quality"})
+
+
+def _coerce_knob_value(raw: object, none_value: float) -> float:
+    """Best-effort float(raw), falling back to `none_value` for anything
+    that isn't a finite number -- this is fed straight from a browser's
+    JSON body, so a missing/garbled/NaN slider value must degrade to the
+    no-op rather than raising or poisoning the render with a NaN."""
+    if isinstance(raw, bool):  # bool is an int subclass; reject explicitly
+        return none_value
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return none_value
+    if not math.isfinite(value):
+        return none_value
+    return value
+
+
+def config_from_values(values: dict) -> VariationConfig:
+    """Map a flat {knob_name: value} dict (the shape the viz frontend's
+    sliders send) onto a VariationConfig.
+
+    Each KNOB_SPEC entry is clamped to its [min, max] and widened from a
+    single scalar into the degenerate (v, v) range the dataclass's
+    range-typed fields expect -- the UI only ever sets exact values (see
+    the plan doc's decision to not expose min/max sliders separately).
+    Missing keys fall back to the knob's `none_value`; unknown keys and
+    non-numeric/non-finite values are silently ignored/defaulted rather
+    than raised, since this is a dev tool fed by a browser, not a
+    validated API.
+
+    `config_from_values({})` is exactly `LEVELS["none"]` -- every
+    none_value above was chosen to make that true.
+    """
+    resolved: dict[str, float] = {}
+    for spec in KNOB_SPEC:
+        name = spec["name"]
+        raw = values.get(name, spec["none_value"])
+        value = _coerce_knob_value(raw, spec["none_value"])
+        value = min(max(value, spec["min"]), spec["max"])
+        if name in _INT_KNOBS:
+            value = int(round(value))
+        resolved[name] = value
+
+    jpeg_v = resolved["jpeg_quality"]
+    jpeg_quality = None if jpeg_v <= 0 else (jpeg_v, jpeg_v)
+
+    return VariationConfig(
+        rotation_deg=(resolved["rotation_deg"], resolved["rotation_deg"]),
+        shear_deg=(resolved["shear_deg"], resolved["shear_deg"]),
+        aspect_scale=(resolved["aspect_scale"], resolved["aspect_scale"]),
+        warp_amplitude=resolved["warp_amplitude"],
+        stroke_jitter=resolved["stroke_jitter"],
+        dropout_prob=resolved["dropout_prob"],
+        truncate_prob=resolved["truncate_prob"],
+        truncate_frac=(0.0, resolved["truncate_frac_max"]),
+        stroke_width=(resolved["stroke_width"], resolved["stroke_width"]),
+        target_height=(resolved["target_height"], resolved["target_height"]),
+        margin=(resolved["margin"], resolved["margin"]),
+        opacity=(resolved["opacity"], resolved["opacity"]),
+        blur_radius=(resolved["blur_radius"], resolved["blur_radius"]),
+        illumination=resolved["illumination"],
+        texture_noise=resolved["texture_noise"],
+        jpeg_quality=jpeg_quality,
+    )
+
+
+def level_values(level: str) -> dict:
+    """The flat UI-value dict (same shape config_from_values consumes)
+    that a preset button should fill the sliders with.
+
+    For each range-typed knob this picks the END OF THE RANGE FURTHEST
+    FROM THE KNOB'S none_value -- i.e. the strongest variation that
+    level permits -- not the midpoint. A midpoint rule is wrong here:
+    LEVELS["large"]'s rotation_deg=(-12, 12) and shear_deg=(-10, 10) are
+    symmetric around their none_value of 0, so their midpoint IS the
+    no-op, and target_height=(44, 84)'s midpoint (64) is *exactly*
+    target_height's none_value too. A "Large" preset has to visibly look
+    like the large level, not collapse back to "None" on half its knobs.
+    The scalar knobs (warp_amplitude, stroke_jitter, dropout_prob,
+    truncate_prob, illumination, texture_noise) aren't ranges and keep
+    their value as-is; truncate_frac_max takes the upper end of
+    truncate_frac (its lower end is always 0, see KNOB_SPEC).
+
+    level_values("none") still round-trips through config_from_values
+    back to LEVELS["none"] exactly: every "none" range is degenerate
+    (lo == hi == none_value), so both the "furthest end" and the
+    tie-break below land on the no-op value regardless.
+    """
+    if level not in LEVELS:
+        raise KeyError(f"unknown variation level: {level!r}")
+    cfg = LEVELS[level]
+
+    def strongest(pair: tuple[float, float], none_value: float) -> float:
+        lo, hi = pair
+        # Ties (e.g. rotation_deg's symmetric +/-12) resolve to `hi` --
+        # "pick the positive end for determinism".
+        return hi if abs(hi - none_value) >= abs(lo - none_value) else lo
+
+    # target_height's (44, 84) in LEVELS["large"] is an exact tie in
+    # distance from none_value=64, so the generic rule above is
+    # ambiguous and would arbitrarily pick `hi`. Break it toward the LOW
+    # end on purpose: this module's own docstring explains that
+    # effective-resolution variation has to be expressed as
+    # target_height jitter, and the measured HME100K/CROHME domain gap
+    # is toward smaller, lower-resolution photographed ink
+    # (preprocess_photo.py records HME100K heights p5=29/p50=57 against
+    # CROHME's rendered default of 64) -- low is the domain-relevant
+    # "strongest" direction here, not an arbitrary tie-break.
+    target_height_value = cfg.target_height[0]
+
+    # jpeg_quality's none_value is the UI sentinel 0 ("off"), which isn't
+    # a member of the (lo, hi) quality range at all, so the generic
+    # "furthest from none_value" rule would wrongly pick the *highest*
+    # (mildest) quality in the range (90 for "large", not 40). The
+    # strongest variation is the worst image quality, i.e. the range's
+    # low end; 0 ("off") only when the level skips the JPEG round-trip
+    # entirely.
+    jpeg_value = 0 if cfg.jpeg_quality is None else cfg.jpeg_quality[0]
+
+    values: dict[str, float] = {
+        "rotation_deg": strongest(cfg.rotation_deg, 0.0),
+        "shear_deg": strongest(cfg.shear_deg, 0.0),
+        "aspect_scale": strongest(cfg.aspect_scale, 1.0),
+        "warp_amplitude": cfg.warp_amplitude,
+        "stroke_jitter": cfg.stroke_jitter,
+        "dropout_prob": cfg.dropout_prob,
+        "truncate_prob": cfg.truncate_prob,
+        "truncate_frac_max": cfg.truncate_frac[1],
+        "stroke_width": round(strongest(cfg.stroke_width, 3)),
+        "target_height": round(target_height_value),
+        "margin": round(strongest(cfg.margin, 4)),
+        "opacity": strongest(cfg.opacity, 1.0),
+        "blur_radius": strongest(cfg.blur_radius, 0.0),
+        "illumination": cfg.illumination,
+        "texture_noise": cfg.texture_noise,
+        "jpeg_quality": jpeg_value,
+    }
+    return values
 
 
 def render_variant(

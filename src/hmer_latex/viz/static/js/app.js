@@ -10,8 +10,16 @@ const drawCanvas = document.getElementById("draw-canvas");
 const drawCanvasCtx = drawCanvas.getContext("2d");
 const undoStrokeButton = document.getElementById("undo-stroke-button");
 const clearCanvasButton = document.getElementById("clear-canvas-button");
-const modeSampleRadio = document.getElementById("mode-sample");
-const modeDrawRadio = document.getElementById("mode-draw");
+const sourceRadiosContainer = document.getElementById("source-radios");
+const variationPanel = document.getElementById("variation-panel");
+const variationKnobsContainer = document.getElementById("variation-knobs");
+const variationSeedInput = document.getElementById("variation-seed");
+const variationRerollButton = document.getElementById("variation-reroll");
+const variationResetButton = document.getElementById("variation-reset");
+const variationPresetNoneButton = document.getElementById("variation-preset-none");
+const variationPresetSmallButton = document.getElementById("variation-preset-small");
+const variationPresetLargeButton = document.getElementById("variation-preset-large");
+const variationPreview = document.getElementById("variation-preview");
 const runButton = document.getElementById("run-button");
 const matchIndicator = document.getElementById("match-indicator");
 const errorBox = document.getElementById("error-box");
@@ -50,6 +58,25 @@ let activeTokenIndex = -1;
 let strokes = [];
 let currentStroke = null;
 
+// Cached /api/sources response -- read by updateInputModeVisibility (to
+// decide whether the current source supports variations) and by the
+// variation-preview/infer paths (to resolve the current source's id),
+// so neither needs its own fetch.
+let sourcesCache = [];
+
+// Cached /api/variation_spec response ({knobs, presets}), plus the live
+// {knob_name: value} map the sliders write into. `knobValues` always has
+// one entry per spec knob (seeded at each knob's none_value on load), so
+// isVariationDirty/render payloads never have to guard for missing keys.
+let variationSpec = null;
+let knobValues = {};
+// Debounced /api/render guard: each render request captures the counter
+// value at send time, and a response is only applied if the counter
+// hasn't moved on -- i.e. a newer request wasn't issued while this one
+// was in flight. Plain monotonic counter, no need for anything fancier.
+let variationRequestCounter = 0;
+let variationDebounceTimer = null;
+
 function clearError() {
   errorBox.textContent = "";
 }
@@ -58,8 +85,15 @@ function showError(message) {
   errorBox.textContent = message;
 }
 
+// The selected input-source radio's value: a dataset source id (from
+// /api/sources) or the fixed sentinel "draw" for the freehand canvas.
+function currentSource() {
+  const checked = sourceRadiosContainer.querySelector('input[name="input-mode"]:checked');
+  return checked ? checked.value : null;
+}
+
 function isDrawMode() {
-  return modeDrawRadio.checked;
+  return currentSource() === "draw";
 }
 
 function updateRunButtonState() {
@@ -155,6 +189,8 @@ function updateInputModeVisibility() {
   samplePickerContainer.hidden = drawMode;
   sampleImageContainer.hidden = drawMode;
   drawContainer.hidden = !drawMode;
+  const meta = sourcesCache.find((s) => s.id === currentSource());
+  variationPanel.hidden = drawMode || !meta || !meta.supports_variations;
   updateRunButtonState();
 }
 
@@ -235,45 +271,273 @@ async function loadCheckpoints() {
     if (meta.best_exprate !== null && meta.best_exprate !== undefined) {
       parts.push(`exprate ${(meta.best_exprate * 100).toFixed(1)}%`);
     }
+    // Show the vocab file's basename + loaded size inline, so e.g.
+    // "vocab_union.json (187)" vs "vocab.json (117)" is visible at a
+    // glance without opening the tooltip.
+    if (meta.vocab_path) {
+      const basename = String(meta.vocab_path).split(/[\\/]/).pop();
+      const size =
+        meta.vocab_size !== null && meta.vocab_size !== undefined ? ` (${meta.vocab_size})` : "";
+      parts.push(`${basename}${size}`);
+    }
     option.textContent = parts.join(" | ");
 
-    if (!meta.loadable) {
+    // `usable` (loadable AND vocab-matched) is what actually gates
+    // selection now -- a checkpoint can be `loadable` yet decode through
+    // a misaligned vocab, which is exactly what vocab_mismatch catches.
+    if (!meta.usable) {
       option.disabled = true;
-      option.title = meta.load_error || "not loadable";
-      option.textContent += " (not loadable)";
+      option.title = meta.vocab_mismatch_message || meta.load_error || "not usable";
+      option.textContent += meta.vocab_mismatch ? " (vocab mismatch)" : " (not loadable)";
     }
     checkpointSelect.appendChild(option);
   }
-  // Prefer the first loadable checkpoint as the default selection.
-  const firstLoadable = Array.from(checkpointSelect.options).find((o) => !o.disabled);
-  if (firstLoadable) checkpointSelect.value = firstLoadable.value;
+  // Prefer the first usable checkpoint as the default selection.
+  const firstUsable = Array.from(checkpointSelect.options).find((o) => !o.disabled);
+  if (firstUsable) checkpointSelect.value = firstUsable.value;
   updateRunButtonState();
 }
 
-async function loadSamples() {
-  const res = await fetch("/api/samples");
+// Builds the "Input source" radios from /api/sources plus a fixed "Draw"
+// sentinel, caches the response (so updateInputModeVisibility doesn't
+// need its own fetch to check supports_variations), and loads the
+// default source's samples.
+async function loadSources() {
+  const res = await fetch("/api/sources");
+  sourcesCache = await res.json();
+
+  sourceRadiosContainer.innerHTML = "";
+  for (const source of sourcesCache) {
+    const label = document.createElement("label");
+    const input = document.createElement("input");
+    input.type = "radio";
+    input.name = "input-mode";
+    input.value = source.id;
+    if (!source.available) {
+      input.disabled = true;
+      label.title = source.unavailable_reason || "unavailable";
+    }
+    input.addEventListener("change", handleSourceChange);
+    label.appendChild(input);
+    label.appendChild(document.createTextNode(` ${source.label} (${source.count})`));
+    sourceRadiosContainer.appendChild(label);
+  }
+  const drawLabel = document.createElement("label");
+  const drawInput = document.createElement("input");
+  drawInput.type = "radio";
+  drawInput.name = "input-mode";
+  drawInput.value = "draw";
+  drawInput.addEventListener("change", handleSourceChange);
+  drawLabel.appendChild(drawInput);
+  drawLabel.appendChild(document.createTextNode(" Draw"));
+  sourceRadiosContainer.appendChild(drawLabel);
+
+  const firstAvailable = sourcesCache.find((s) => s.available);
+  const defaultInput = sourceRadiosContainer.querySelector(
+    `input[value="${firstAvailable ? firstAvailable.id : "draw"}"]`
+  );
+  if (defaultInput) defaultInput.checked = true;
+
+  updateInputModeVisibility();
+  if (!isDrawMode()) {
+    await loadSamples(currentSource());
+  }
+}
+
+async function handleSourceChange() {
+  updateInputModeVisibility();
+  if (!isDrawMode()) {
+    await loadSamples(currentSource());
+  }
+}
+
+async function loadSamples(sourceId) {
+  const res = await fetch(`/api/samples?source=${encodeURIComponent(sourceId)}`);
   const samples = await res.json();
   sampleSelect.innerHTML = "";
   for (const sample of samples) {
     const option = document.createElement("option");
     option.value = sample.id;
-    option.textContent = `${sample.filename} -- ${sample.reference}`;
+    const tags = (sample.tags || []).join(", ");
+    option.textContent = `${sample.id} [${tags}] -- ${sample.reference}`;
     sampleSelect.appendChild(option);
   }
   if (samples.length > 0) {
     sampleSelect.value = samples[0].id;
-    updateSampleImage();
   }
+  updateSampleImage();
+  scheduleVariationPreviewUpdate();
   updateRunButtonState();
 }
 
 function updateSampleImage() {
-  if (!sampleSelect.value) {
+  if (!sampleSelect.value || isDrawMode()) {
     sampleImage.hidden = true;
     return;
   }
-  sampleImage.src = `/api/samples/${encodeURIComponent(sampleSelect.value)}/image`;
+  sampleImage.src = `/api/samples/${encodeURIComponent(currentSource())}/${encodeURIComponent(sampleSelect.value)}/image`;
   sampleImage.hidden = false;
+}
+
+// -- Variation panel -----------------------------------------------------
+//
+// Built entirely from /api/variation_spec rather than hardcoded, so a
+// knob added to Python's KNOB_SPEC shows up here with no parallel edit.
+
+async function loadVariationSpec() {
+  const res = await fetch("/api/variation_spec");
+  variationSpec = await res.json();
+  for (const knob of variationSpec.knobs) {
+    knobValues[knob.name] = knob.none_value;
+  }
+  buildVariationPanel();
+}
+
+// jpeg_quality's UI value isn't its config value -- 0 means "skip the
+// JPEG round-trip entirely" (VariationConfig.jpeg_quality=None), not
+// "quality 0". Showing a bare "0" on the slider readout would read as a
+// real (if extreme) quality setting, which is exactly backwards -- make
+// the "off" meaning visible instead of a trap for whoever's dragging it.
+function formatKnobReadout(knob, value) {
+  if (knob.name === "jpeg_quality" && Number(value) <= 0) return "off";
+  return String(value);
+}
+
+function buildKnobRow(knob) {
+  const row = document.createElement("div");
+  row.className = "variation-knob-row";
+
+  const label = document.createElement("span");
+  label.className = "variation-knob-label";
+  label.textContent = knob.label;
+  row.appendChild(label);
+
+  const input = document.createElement("input");
+  input.type = "range";
+  input.min = String(knob.min);
+  input.max = String(knob.max);
+  input.step = String(knob.step);
+  input.value = String(knobValues[knob.name]);
+  input.dataset.knob = knob.name;
+
+  const readout = document.createElement("span");
+  readout.className = "variation-knob-readout";
+  readout.textContent = formatKnobReadout(knob, knobValues[knob.name]);
+
+  input.addEventListener("input", () => {
+    const value = Number(input.value);
+    knobValues[knob.name] = value;
+    readout.textContent = formatKnobReadout(knob, value);
+    scheduleVariationPreviewUpdate();
+  });
+
+  row.appendChild(input);
+  row.appendChild(readout);
+  return row;
+}
+
+function buildVariationPanel() {
+  variationKnobsContainer.innerHTML = "";
+  const byGroup = {};
+  for (const knob of variationSpec.knobs) {
+    (byGroup[knob.group] = byGroup[knob.group] || []).push(knob);
+  }
+  // Matches variations.py's own three documented groups; a group with no
+  // knobs (shouldn't happen today) is simply skipped.
+  for (const groupName of ["geometry", "raster", "photometric"]) {
+    const knobs = byGroup[groupName];
+    if (!knobs) continue;
+    const groupDiv = document.createElement("div");
+    groupDiv.className = "variation-group";
+    const heading = document.createElement("h3");
+    heading.textContent = groupName;
+    groupDiv.appendChild(heading);
+    for (const knob of knobs) {
+      groupDiv.appendChild(buildKnobRow(knob));
+    }
+    variationKnobsContainer.appendChild(groupDiv);
+  }
+}
+
+// Writes `values` (a flat {knob_name: value} dict -- a preset, or every
+// knob's none_value for Reset) into both `knobValues` and the live
+// slider/readout DOM, then re-renders the preview.
+function setKnobValues(values) {
+  for (const knob of variationSpec.knobs) {
+    const value = values[knob.name] !== undefined ? values[knob.name] : knob.none_value;
+    knobValues[knob.name] = value;
+    const input = variationKnobsContainer.querySelector(`input[data-knob="${knob.name}"]`);
+    if (!input) continue;
+    input.value = String(value);
+    const readout = input.parentElement.querySelector(".variation-knob-readout");
+    if (readout) readout.textContent = formatKnobReadout(knob, value);
+  }
+  scheduleVariationPreviewUpdate();
+}
+
+// "Dirty" = at least one knob differs from its none_value -- the signal
+// that decides whether Run sends a plain sample_id or a variation+seed,
+// and whether the preview shows the plain image or a rendered one.
+// Gated on the *current* source supporting variations at all: knobValues
+// isn't reset on a source switch (there's no need to, since the panel is
+// just hidden), so without this check, leaving CROHME with a non-default
+// preset active and switching to HME100K/Draw would still read as dirty
+// and try to send a variation to a source with no stroke cache.
+function isVariationDirty() {
+  if (!variationSpec) return false;
+  const meta = sourcesCache.find((s) => s.id === currentSource());
+  if (!meta || !meta.supports_variations) return false;
+  return variationSpec.knobs.some((knob) => knobValues[knob.name] !== knob.none_value);
+}
+
+function scheduleVariationPreviewUpdate() {
+  if (variationDebounceTimer) clearTimeout(variationDebounceTimer);
+  variationDebounceTimer = setTimeout(renderVariationPreview, 150);
+}
+
+async function renderVariationPreview() {
+  const source = currentSource();
+  const meta = sourcesCache.find((s) => s.id === source);
+  if (!variationSpec || !meta || !meta.supports_variations || !sampleSelect.value) {
+    variationPreview.hidden = true;
+    return;
+  }
+
+  if (!isVariationDirty()) {
+    // No knob has moved off its no-op value -- just show the plain
+    // catalog image rather than paying for a render round-trip that
+    // would reproduce it byte-for-byte anyway.
+    variationPreview.src = `/api/samples/${encodeURIComponent(source)}/${encodeURIComponent(sampleSelect.value)}/image`;
+    variationPreview.hidden = false;
+    return;
+  }
+
+  const requestId = ++variationRequestCounter;
+  try {
+    const res = await fetch("/api/render", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source,
+        sample_id: sampleSelect.value,
+        variation: { ...knobValues },
+        seed: Number(variationSeedInput.value) || 0,
+      }),
+    });
+    const body = await res.json();
+    // A newer render was requested while this one was in flight --
+    // discard this (now-stale) response rather than clobbering a fresher
+    // preview with an older one.
+    if (requestId !== variationRequestCounter) return;
+    if (!res.ok) {
+      showError(body.error || `render failed (${res.status})`);
+      return;
+    }
+    variationPreview.src = body.image;
+    variationPreview.hidden = false;
+  } catch (err) {
+    if (requestId === variationRequestCounter) showError(String(err));
+  }
 }
 
 // Attaches hover/click handlers to a token chip that corresponds to a real
@@ -645,9 +909,23 @@ async function runInference() {
 
   runButton.disabled = true;
   try {
-    const requestBody = isDrawMode()
-      ? { checkpoint_id: checkpointSelect.value, strokes }
-      : { checkpoint_id: checkpointSelect.value, sample_id: sampleSelect.value };
+    let requestBody;
+    if (isDrawMode()) {
+      requestBody = { checkpoint_id: checkpointSelect.value, strokes };
+    } else {
+      requestBody = {
+        checkpoint_id: checkpointSelect.value,
+        source: currentSource(),
+        sample_id: sampleSelect.value,
+      };
+      // Only send variation/seed when the panel is actually dirty --
+      // matches the preview's own plain-vs-rendered split, and keeps a
+      // "None"-preset run byte-identical to a plain sample run.
+      if (isVariationDirty()) {
+        requestBody.variation = { ...knobValues };
+        requestBody.seed = Number(variationSeedInput.value) || 0;
+      }
+    }
     const res = await fetch("/api/infer", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -694,12 +972,24 @@ async function runInference() {
 checkpointSelect.addEventListener("change", updateRunButtonState);
 sampleSelect.addEventListener("change", () => {
   updateSampleImage();
+  scheduleVariationPreviewUpdate();
   updateRunButtonState();
 });
 runButton.addEventListener("click", runInference);
 
-modeSampleRadio.addEventListener("change", updateInputModeVisibility);
-modeDrawRadio.addEventListener("change", updateInputModeVisibility);
+variationPresetNoneButton.addEventListener("click", () => setKnobValues(variationSpec.presets.none));
+variationPresetSmallButton.addEventListener("click", () => setKnobValues(variationSpec.presets.small));
+variationPresetLargeButton.addEventListener("click", () => setKnobValues(variationSpec.presets.large));
+variationResetButton.addEventListener("click", () => {
+  const noneValues = {};
+  for (const knob of variationSpec.knobs) noneValues[knob.name] = knob.none_value;
+  setKnobValues(noneValues);
+});
+variationRerollButton.addEventListener("click", () => {
+  variationSeedInput.value = String(Math.floor(Math.random() * 1_000_000_000));
+  scheduleVariationPreviewUpdate();
+});
+variationSeedInput.addEventListener("input", scheduleVariationPreviewUpdate);
 
 drawCanvas.addEventListener("pointerdown", handlePointerDown);
 drawCanvas.addEventListener("pointermove", handlePointerMove);
@@ -725,4 +1015,5 @@ headSelect.addEventListener("change", () => {
 showAllHeadsCheckbox.addEventListener("change", renderCrossAttnOverlay);
 
 loadCheckpoints().catch((err) => showError(String(err)));
-loadSamples().catch((err) => showError(String(err)));
+loadVariationSpec().catch((err) => showError(String(err)));
+loadSources().catch((err) => showError(String(err)));

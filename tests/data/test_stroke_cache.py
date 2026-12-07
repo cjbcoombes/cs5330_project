@@ -76,3 +76,32 @@ def test_multiple_expressions_are_independently_sliceable(tmp_path):
     assert b_label == "y"
     assert len(b_strokes) == 1
     np.testing.assert_allclose(b_strokes[0], [[1.0, 1.0], [2.0, 2.0]])
+
+
+def test_get_by_id_agrees_with_getitem(tmp_path):
+    (tmp_path / "a.inkml").write_text(INKML)
+    (tmp_path / "b.inkml").write_text(
+        INKML.replace("$x^{2}$", "y").replace(
+            '<trace id="0">10 10, 20 20, 30 10</trace>\n<trace id="1">40 5, 45 8</trace>',
+            '<trace id="0">1 1, 2 2</trace>',
+        )
+    )
+    out = tmp_path / "cache.npz"
+    save_stroke_cache([tmp_path], out, show_progress=False)
+    cache = StrokeCache(out)
+
+    for idx, expr_id in enumerate(cache.ids):
+        by_index_strokes, by_index_label = cache[idx]
+        by_id_strokes, by_id_label = cache.get_by_id(expr_id)
+        assert by_id_label == by_index_label
+        assert len(by_id_strokes) == len(by_index_strokes)
+        for a, b in zip(by_id_strokes, by_index_strokes):
+            np.testing.assert_array_equal(a, b)
+
+
+def test_get_by_id_unknown_id_raises_key_error(tmp_path, inkml_dir):
+    out = tmp_path / "cache.npz"
+    save_stroke_cache([inkml_dir], out, show_progress=False)
+    cache = StrokeCache(out)
+    with pytest.raises(KeyError):
+        cache.get_by_id("does-not-exist")

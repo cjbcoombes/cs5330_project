@@ -90,7 +90,10 @@ def build_model(config: ExperimentConfig, vocab_size: int) -> HMERModel:
 
 
 def load_for_inference(
-    checkpoint_path: str | Path, device: torch.device, strict: bool = True
+    checkpoint_path: str | Path,
+    device: torch.device,
+    strict: bool = True,
+    vocab_path: str | Path | None = None,
 ) -> tuple[HMERModel, Vocab, ExperimentConfig, LoadInfo]:
     """Rebuild a model from a checkpoint written by train.save_checkpoint.
 
@@ -113,6 +116,15 @@ def load_for_inference(
       the checkpoint's own vocab size (so the weights load cleanly) and
       `LoadInfo.vocab_mismatch`/`vocab_mismatch_message` flag that token ids
       in this model may not line up with the current vocab.
+
+    `vocab_path`, when given, overrides both `blob["vocab_path"]` and
+    `config.data.vocab_path`. The checkpoint stores that path as whatever the
+    training run happened to pass on the command line, almost always relative
+    -- fine for train.py and evaluate.py, which are run from the repo root,
+    but not for a caller like the viz registry that doesn't control the
+    process cwd. Such a caller already knows its own repo root and can
+    resolve the stored (possibly relative) path itself; this parameter lets
+    it hand over that resolved, cwd-independent path instead.
     """
     blob = torch.load(checkpoint_path, map_location=device, weights_only=False)
 
@@ -128,7 +140,8 @@ def load_for_inference(
                     raise
                 info.unknown_config_keys.append(key)
 
-    vocab_path = blob.get("vocab_path", config.data.vocab_path)
+    if vocab_path is None:
+        vocab_path = blob.get("vocab_path", config.data.vocab_path)
     vocab = Vocab.load(vocab_path)
 
     state = blob["model"]
@@ -222,18 +235,29 @@ def evaluate(
     return expression_metrics(preds, refs), samples
 
 
-def checkpoint_metadata(path: str | Path) -> dict:
+def checkpoint_metadata(path: str | Path, vocab_path: str | Path | None = None) -> dict:
     """Summarize a checkpoint without necessarily being able to load it.
 
     Meant for a "which checkpoint is this, and will it even load" view (the
-    planned viz tool's checkpoint picker) -- it never raises, even for a
-    checkpoint that `load_for_inference` can't build a model from: whatever
-    `torch.load` gives up is reported with `loadable=False` and `load_error`
-    set, rather than propagating.
+    viz tool's checkpoint picker) -- it never raises, even for a checkpoint
+    that `load_for_inference` can't build a model from: whatever `torch.load`
+    gives up is reported with `loadable=False` and `load_error` set, rather
+    than propagating. `vocab_path` passes through to `load_for_inference`
+    unchanged -- see that function's docstring for why a caller would want
+    to override the checkpoint's stored (possibly relative) path.
 
     Best-metric keys vary across checkpoint generations (`best_exprate` is
     current; older runs may only have `best_val_loss` or `best_loss`), so
     they're read with `.get()` rather than assumed present.
+
+    `loadable` keeps its original, narrower meaning -- "a model can be
+    constructed from this at all" -- because evaluate.py and
+    train.load_init_weights key hard-fail decisions off it and must not
+    change behavior. `usable` is the new, stricter signal (`loadable and not
+    vocab_mismatch`) the viz picker should actually gate on: a checkpoint
+    that loads cleanly but can only do so by silently decoding through the
+    wrong vocab (see the CROHME-era checkpoints vs. the post-canonicalization
+    vocab.json) is not something the viz should offer without a loud warning.
     """
     result: dict = {
         "epoch": None,
@@ -244,6 +268,12 @@ def checkpoint_metadata(path: str | Path) -> dict:
         "vocab_path": None,
         "loadable": False,
         "load_error": None,
+        "vocab_size": None,
+        "checkpoint_vocab_size": None,
+        "vocab_mismatch": False,
+        "vocab_mismatch_message": None,
+        "unknown_config_keys": [],
+        "usable": False,
     }
 
     try:
@@ -259,10 +289,22 @@ def checkpoint_metadata(path: str | Path) -> dict:
     result["vocab_path"] = blob.get("vocab_path")
 
     try:
-        load_for_inference(path, torch.device("cpu"), strict=False)
+        _model, vocab, _config, info = load_for_inference(
+            path, torch.device("cpu"), strict=False, vocab_path=vocab_path
+        )
         result["loadable"] = True
+        result["vocab_size"] = len(vocab)
+        # The model is always constructed at the embedding size that let its
+        # weights load -- len(vocab) when sizes agree, the checkpoint's own
+        # (smaller) size when `info.vocab_mismatch` rescued the load.
+        result["checkpoint_vocab_size"] = _model.decoder.embed.weight.shape[0]
+        result["vocab_mismatch"] = info.vocab_mismatch
+        result["vocab_mismatch_message"] = info.vocab_mismatch_message
+        result["unknown_config_keys"] = info.unknown_config_keys
+        result["usable"] = result["loadable"] and not info.vocab_mismatch
     except Exception as e:  # noqa: BLE001 -- deliberately broad, see docstring
         result["loadable"] = False
+        result["usable"] = False
         result["load_error"] = f"{type(e).__name__}: {e}"
 
     return result

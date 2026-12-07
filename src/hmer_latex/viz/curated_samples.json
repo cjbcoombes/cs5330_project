@@ -1,0 +1,344 @@
+{
+  "sources": [
+    {
+      "id": "crohme_test",
+      "label": "CROHME 2023 test",
+      "dir": "data/processed/crohme_test",
+      "stroke_cache": "data/processed/crohme_strokes_test.npz",
+      "samples": [
+        {
+          "id": "UN19_1004_em_50.png",
+          "tags": [
+            "short"
+          ]
+        },
+        {
+          "id": "UN19_1015_em_195.png",
+          "tags": [
+            "long"
+          ]
+        },
+        {
+          "id": "UN19_1029_em_410.png",
+          "tags": [
+            "medium"
+          ]
+        },
+        {
+          "id": "UN19_1029_em_416.png",
+          "tags": [
+            "medium"
+          ]
+        },
+        {
+          "id": "UN19_1046_em_661.png",
+          "tags": [
+            "long"
+          ]
+        },
+        {
+          "id": "UN19_1050_em_725.png",
+          "tags": [
+            "medium"
+          ]
+        },
+        {
+          "id": "UN19wb_1117_em_1126.png",
+          "tags": [
+            "medium"
+          ]
+        },
+        {
+          "id": "form_210_E1674.png",
+          "tags": [
+            "short"
+          ]
+        },
+        {
+          "id": "form_271_E2166.png",
+          "tags": [
+            "medium"
+          ]
+        },
+        {
+          "id": "form_316_E2521.png",
+          "tags": [
+            "short"
+          ]
+        },
+        {
+          "id": "form_355_E2837.png",
+          "tags": [
+            "long"
+          ]
+        },
+        {
+          "id": "form_362_E2892.png",
+          "tags": [
+            "medium"
+          ]
+        },
+        {
+          "id": "form_366_E2925.png",
+          "tags": [
+            "short"
+          ]
+        },
+        {
+          "id": "form_376_E3008.png",
+          "tags": [
+            "medium"
+          ]
+        },
+        {
+          "id": "form_381_E3041.png",
+          "tags": [
+            "short"
+          ]
+        },
+        {
+          "id": "form_388_E3102.png",
+          "tags": [
+            "short"
+          ]
+        },
+        {
+          "id": "form_5_213_E1064.png",
+          "tags": [
+            "long"
+          ]
+        },
+        {
+          "id": "form_5_248_E1238.png",
+          "tags": [
+            "medium"
+          ]
+        },
+        {
+          "id": "form_5_255_E1272.png",
+          "tags": [
+            "short"
+          ]
+        },
+        {
+          "id": "form_5_287_E1432.png",
+          "tags": [
+            "short"
+          ]
+        },
+        {
+          "id": "form_5_296_E1477.png",
+          "tags": [
+            "long"
+          ]
+        },
+        {
+          "id": "form_5_f_213_E1064.png",
+          "tags": [
+            "long"
+          ]
+        },
+        {
+          "id": "form_5_f_220_E1097.png",
+          "tags": [
+            "long"
+          ]
+        },
+        {
+          "id": "form_5_f_243_E1215.png",
+          "tags": [
+            "medium"
+          ]
+        },
+        {
+          "id": "form_5_f_736_E3678.png",
+          "tags": [
+            "long"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "hme100k_test",
+      "label": "HME100K test",
+      "dir": "data/processed/hme100k_test",
+      "samples": [
+        {
+          "id": "test_1047.png",
+          "tags": [
+            "hard",
+            "uncovered"
+          ]
+        },
+        {
+          "id": "test_12107.png",
+          "tags": [
+            "hard",
+            "uncovered"
+          ]
+        },
+        {
+          "id": "test_1298.png",
+          "tags": [
+            "medium",
+            "covered"
+          ]
+        },
+        {
+          "id": "test_1315.png",
+          "tags": [
+            "hard",
+            "uncovered"
+          ]
+        },
+        {
+          "id": "test_13282.png",
+          "tags": [
+            "easy",
+            "uncovered"
+          ]
+        },
+        {
+          "id": "test_13286.png",
+          "tags": [
+            "easy",
+            "covered"
+          ]
+        },
+        {
+          "id": "test_14939.png",
+          "tags": [
+            "easy",
+            "covered"
+          ]
+        },
+        {
+          "id": "test_17825.png",
+          "tags": [
+            "medium",
+            "uncovered"
+          ]
+        },
+        {
+          "id": "test_19200.png",
+          "tags": [
+            "medium",
+            "covered"
+          ]
+        },
+        {
+          "id": "test_20270.png",
+          "tags": [
+            "medium",
+            "covered"
+          ]
+        },
+        {
+          "id": "test_2057.png",
+          "tags": [
+            "easy",
+            "covered"
+          ]
+        },
+        {
+          "id": "test_2196.png",
+          "tags": [
+            "hard",
+            "covered"
+          ]
+        },
+        {
+          "id": "test_22571.png",
+          "tags": [
+            "medium",
+            "covered"
+          ]
+        },
+        {
+          "id": "test_23158.png",
+          "tags": [
+            "easy",
+            "uncovered"
+          ]
+        },
+        {
+          "id": "test_28471.png",
+          "tags": [
+            "hard",
+            "uncovered"
+          ]
+        },
+        {
+          "id": "test_29132.png",
+          "tags": [
+            "easy",
+            "uncovered"
+          ]
+        },
+        {
+          "id": "test_3403.png",
+          "tags": [
+            "hard",
+            "covered"
+          ]
+        },
+        {
+          "id": "test_3930.png",
+          "tags": [
+            "easy",
+            "covered"
+          ]
+        },
+        {
+          "id": "test_4166.png",
+          "tags": [
+            "medium",
+            "uncovered"
+          ]
+        },
+        {
+          "id": "test_5126.png",
+          "tags": [
+            "hard",
+            "covered"
+          ]
+        },
+        {
+          "id": "test_5541.png",
+          "tags": [
+            "easy",
+            "uncovered"
+          ]
+        },
+        {
+          "id": "test_6421.png",
+          "tags": [
+            "medium",
+            "uncovered"
+          ]
+        },
+        {
+          "id": "test_7134.png",
+          "tags": [
+            "hard",
+            "covered"
+          ]
+        },
+        {
+          "id": "test_7218.png",
+          "tags": [
+            "hard",
+            "uncovered"
+          ]
+        },
+        {
+          "id": "test_7471.png",
+          "tags": [
+            "medium",
+            "uncovered"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -109,6 +109,32 @@ def test_strict_false_flags_vocab_mismatch_and_still_loads(tmp_path):
     assert model.decoder.embed.weight.shape[0] == len(small_vocab)
 
 
+def test_load_for_inference_vocab_path_override_takes_precedence(tmp_path):
+    """A caller-supplied vocab_path wins over both the blob's stored path and
+    config.data.vocab_path -- this is what lets the viz registry hand over a
+    cwd-resolved path instead of the checkpoint's relative one."""
+    config = _tiny_config()
+    stored_vocab_path = _write_vocab(tmp_path, ["a", "b", "+"])
+    config.data.vocab_path = stored_vocab_path
+    vocab = Vocab.load(stored_vocab_path)
+
+    ckpt_path = _write_checkpoint(tmp_path, "ckpt.pt", config, vocab)
+
+    override_vocab_path = _write_vocab(tmp_path, ["x", "y", "z", "+"])
+    override_vocab = Vocab.load(override_vocab_path)
+
+    # The override vocab has a different size than what the checkpoint's
+    # weights were built for, so this should trip vocab_mismatch -- proof
+    # the override path, not the stored one, was actually used.
+    model, loaded_vocab, _config, info = load_for_inference(
+        ckpt_path, torch.device("cpu"), strict=False, vocab_path=override_vocab_path
+    )
+
+    assert loaded_vocab.itos == override_vocab.itos
+    assert info.vocab_mismatch is True
+    assert str(len(override_vocab)) in info.vocab_mismatch_message
+
+
 def test_checkpoint_metadata_on_loadable_checkpoint(tmp_path):
     config = _tiny_config()
     vocab_path = _write_vocab(tmp_path, ["a", "b", "+"])
@@ -127,6 +153,61 @@ def test_checkpoint_metadata_on_loadable_checkpoint(tmp_path):
     assert meta["vocab_path"] == vocab_path
     assert meta["loadable"] is True
     assert meta["load_error"] is None
+    assert meta["usable"] is True
+    assert meta["vocab_mismatch"] is False
+    assert meta["vocab_size"] == len(vocab)
+    assert meta["vocab_size"] == meta["checkpoint_vocab_size"]
+
+
+def test_checkpoint_metadata_flags_vocab_mismatch_as_unusable(tmp_path):
+    """A checkpoint whose embedding is sized for N+k tokens while the current
+    vocab file has N should still report loadable=True (the weights do load,
+    at the checkpoint's own size) but usable=False -- this is the exact shape
+    of the CROHME-era checkpoints vs. the post-canonicalization vocab.json."""
+    config = _tiny_config()
+    vocab_path = _write_vocab(tmp_path, ["a", "b", "+"])
+    config.data.vocab_path = vocab_path
+    on_disk_vocab = Vocab.load(vocab_path)
+
+    bigger_vocab = Vocab(["a", "b", "+", "c", "d"])  # 2 extra tokens vs. the on-disk vocab.json
+    ckpt_path = _write_checkpoint(tmp_path, "ckpt.pt", config, bigger_vocab)
+
+    meta = checkpoint_metadata(ckpt_path)
+
+    assert meta["loadable"] is True
+    assert meta["usable"] is False
+    assert meta["vocab_mismatch"] is True
+    assert meta["vocab_mismatch_message"]
+    assert meta["checkpoint_vocab_size"] == len(bigger_vocab)
+    assert meta["vocab_size"] == len(on_disk_vocab)  # the vocab.json actually loaded, not the checkpoint's
+
+
+def test_checkpoint_metadata_on_completely_unreadable_file_has_full_key_set(tmp_path):
+    """Even when torch.load can't open the file at all, every key the viz
+    picker depends on should be present (with stable None/False defaults)."""
+    path = tmp_path / "not_a_checkpoint.pt"
+    path.write_bytes(b"not a torch checkpoint")
+
+    meta = checkpoint_metadata(path)
+
+    assert meta["usable"] is False
+    expected_keys = {
+        "epoch",
+        "best_exprate",
+        "best_val_loss",
+        "best_loss",
+        "config",
+        "vocab_path",
+        "loadable",
+        "load_error",
+        "vocab_size",
+        "checkpoint_vocab_size",
+        "vocab_mismatch",
+        "vocab_mismatch_message",
+        "unknown_config_keys",
+        "usable",
+    }
+    assert expected_keys <= meta.keys()
 
 
 def test_checkpoint_metadata_defensive_about_best_metric_key(tmp_path):

@@ -189,10 +189,33 @@
       color: #888;
       font-style: italic;
     }
+
+    /* Input-source radios are built from /api/sources + a fixed "Draw"
+       sentinel -- same look as the old static mode-toggle, just populated
+       in JS so an unavailable dataset can render disabled with a reason. */
+    #source-radios { display: flex; gap: 0.75rem; flex-wrap: wrap; }
+    #source-radios label { font-weight: 400; display: flex; align-items: center; gap: 0.3rem; margin-bottom: 0; white-space: nowrap; }
+    #source-radios input:disabled + * { color: #999; }
+
+    /* Variation panel: a 3-column grid, one column per KNOB_SPEC group
+       (geometry/raster/photometric), kept compact so 16 sliders don't push
+       the attention panels far down the page. */
+    #variation-panel { background: #f5f5f5; border-radius: 4px; padding: 0.75rem 1rem; }
+    #variation-panel > h2 { margin-top: 0; }
+    .variation-presets { margin-bottom: 0.6rem; }
+    .variation-groups { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 1rem; }
+    .variation-group h3 { font-size: 0.8rem; font-weight: 700; text-transform: uppercase; color: #666; margin: 0.4rem 0 0.3rem; }
+    .variation-knob-row { display: flex; align-items: center; gap: 0.4rem; margin-bottom: 0.25rem; font-size: 0.8rem; }
+    .variation-knob-label { flex: 0 0 9.5rem; }
+    .variation-knob-row input[type="range"] { flex: 1; min-width: 0; }
+    .variation-knob-readout { flex: 0 0 3rem; text-align: right; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .variation-seed-row { align-items: flex-end; margin-top: 0.6rem; }
+    .variation-seed-row input[type="number"] { width: 6rem; padding: 0.3rem; }
+    #variation-preview { max-width: 100%; max-height: 220px; border: 1px solid #ccc; margin-top: 0.6rem; display: block; }
   </style>
 </head>
 <body>
-  <h1>HMER Inference Viz (M2 skeleton)</h1>
+  <h1>HMER Inference Viz</h1>
 
   <div class="row">
     <div>
@@ -201,10 +224,7 @@
     </div>
     <div>
       <label>Input source</label>
-      <div class="mode-toggle">
-        <label><input type="radio" name="input-mode" id="mode-sample" value="sample" checked> Sample</label>
-        <label><input type="radio" name="input-mode" id="mode-draw" value="draw"> Draw</label>
-      </div>
+      <div id="source-radios" class="mode-toggle"></div>
     </div>
     <div id="sample-picker-container">
       <label for="sample-select">Sample</label>
@@ -215,6 +235,25 @@
   <div id="sample-image-container">
     <img id="sample-image" alt="selected sample" hidden>
   </div>
+
+  <section id="variation-panel" hidden>
+    <h2>Variation controls<span class="attn-hint">re-renders the CROHME ink through synthetic distortion knobs; "dirty" (non-default) settings feed the preview into Run instead of the plain sample image</span></h2>
+    <div class="variation-presets row">
+      <button type="button" id="variation-preset-none">None</button>
+      <button type="button" id="variation-preset-small">Small</button>
+      <button type="button" id="variation-preset-large">Large</button>
+      <button type="button" id="variation-reset">Reset</button>
+    </div>
+    <div id="variation-knobs" class="variation-groups"></div>
+    <div class="row variation-seed-row">
+      <div>
+        <label for="variation-seed">Seed</label>
+        <input type="number" id="variation-seed" min="0" step="1" value="0">
+      </div>
+      <button type="button" id="variation-reroll">Reroll</button>
+    </div>
+    <img id="variation-preview" alt="variation preview" hidden>
+  </section>
 
   <div id="draw-container" hidden>
     <label for="draw-canvas">Draw a math expression</label>

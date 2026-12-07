@@ -5,7 +5,14 @@ import time
 import numpy as np
 
 from hmer_latex.data.render_inkml import render_strokes
-from hmer_latex.data.variations import LEVELS, VariationConfig, render_variant
+from hmer_latex.data.variations import (
+    KNOB_SPEC,
+    LEVELS,
+    VariationConfig,
+    config_from_values,
+    level_values,
+    render_variant,
+)
 
 
 def make_strokes():
@@ -104,6 +111,127 @@ def test_warp_is_a_smooth_field_not_per_point_noise():
     # Consecutive displacement deltas should be small relative to the
     # overall displacement magnitude -- a smooth field, not noise.
     assert np.abs(step_deltas).mean() < np.abs(disp).std() + 1e-6
+
+
+def test_config_from_values_empty_dict_is_none_level():
+    assert config_from_values({}) == LEVELS["none"]
+
+
+def test_level_values_round_trip_for_every_level():
+    for level in LEVELS:
+        cfg = config_from_values(level_values(level))
+        assert isinstance(cfg, VariationConfig)
+    assert config_from_values(level_values("none")) == LEVELS["none"]
+
+
+def test_none_level_values_matches_render_variant_identity():
+    """The headline invariant, reached through the UI mapping this time:
+    a slider panel reset to the "none" preset must reproduce bare
+    render_strokes exactly, same as LEVELS["none"] does directly."""
+    strokes = make_strokes()
+    plain = np.asarray(render_strokes(strokes))
+    cfg = config_from_values(level_values("none"))
+    varied = np.asarray(render_variant(strokes, cfg, np.random.default_rng(0)))
+    np.testing.assert_array_equal(varied, plain)
+
+
+def test_config_from_values_clamps_out_of_range():
+    for spec in KNOB_SPEC:
+        name = spec["name"]
+        above = config_from_values({name: spec["max"] + 1000})
+        below = config_from_values({name: spec["min"] - 1000})
+        at_max = config_from_values({name: spec["max"]})
+        at_min = config_from_values({name: spec["min"]})
+        assert above == at_max, f"{name} did not clamp to max"
+        assert below == at_min, f"{name} did not clamp to min"
+
+
+def test_config_from_values_garbage_falls_back_to_none_value():
+    for spec in KNOB_SPEC:
+        name = spec["name"]
+        for garbage in (None, "abc", float("nan"), float("inf")):
+            cfg = config_from_values({name: garbage})
+            assert cfg == LEVELS["none"], f"{name}={garbage!r} did not fall back to none"
+
+    # A missing key and an unrelated unknown key must also degrade to
+    # the no-op, not raise.
+    assert config_from_values({"not_a_real_knob": 999}) == LEVELS["none"]
+    assert config_from_values({}) == LEVELS["none"]
+
+
+def test_level_values_small_and_large_are_not_the_none_noop():
+    """Regression guard: level_values used to use a midpoint rule, which
+    silently collapsed rotation_deg/shear_deg (symmetric ranges) and
+    target_height (midpoint == none_value exactly) back to "none" for
+    every level. The preset has to actually move those knobs."""
+    none_cfg = LEVELS["none"]
+    for level in ("small", "large"):
+        cfg = config_from_values(level_values(level))
+        assert cfg != none_cfg
+        assert cfg.rotation_deg != none_cfg.rotation_deg
+        assert cfg.shear_deg != none_cfg.shear_deg
+        assert cfg.aspect_scale != none_cfg.aspect_scale
+        assert cfg.target_height != none_cfg.target_height
+
+
+def test_large_level_values_render_differs_materially_from_none():
+    """So a future refactor of level_values can't silently re-flatten
+    the presets: Large has to actually look different from None."""
+    strokes = make_strokes()
+    none_cfg = config_from_values(level_values("none"))
+    large_cfg = config_from_values(level_values("large"))
+    none_img = np.asarray(
+        render_variant(strokes, none_cfg, np.random.default_rng(0)), dtype=np.float32
+    )
+    large_img = np.asarray(
+        render_variant(strokes, large_cfg, np.random.default_rng(0)), dtype=np.float32
+    )
+    # Images can differ in size (target_height/margin moved), so compare
+    # on a common canvas padded to the larger shape rather than assuming
+    # equal shapes.
+    h = max(none_img.shape[0], large_img.shape[0])
+    w = max(none_img.shape[1], large_img.shape[1])
+    none_pad = np.full((h, w), 255.0, dtype=np.float32)
+    large_pad = np.full((h, w), 255.0, dtype=np.float32)
+    none_pad[: none_img.shape[0], : none_img.shape[1]] = none_img
+    large_pad[: large_img.shape[0], : large_img.shape[1]] = large_img
+    mean_abs_diff = np.abs(none_pad - large_pad).mean()
+    assert mean_abs_diff > 5.0, f"large preset barely differs from none ({mean_abs_diff:.3f})"
+
+
+def test_jpeg_quality_zero_means_off():
+    assert config_from_values({"jpeg_quality": 0}).jpeg_quality is None
+    assert config_from_values({"jpeg_quality": 75}).jpeg_quality == (75, 75)
+
+
+def test_render_variant_determinism_with_values_mapping():
+    strokes = make_strokes()
+    cfg = config_from_values(level_values("large"))
+    a = render_variant(strokes, cfg, np.random.default_rng(7))
+    b = render_variant(strokes, cfg, np.random.default_rng(7))
+    np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+    images = [
+        np.asarray(render_variant(strokes, cfg, np.random.default_rng(seed)))
+        for seed in range(8)
+    ]
+    assert any(
+        img.shape != images[0].shape or not np.array_equal(img, images[0])
+        for img in images[1:]
+    )
+
+
+def test_knob_spec_entries_are_all_honored_by_config_from_values():
+    """Guards against KNOB_SPEC growing a knob that config_from_values
+    forgets to map (or vice versa): pushing every knob to its max, one
+    at a time, must change *something* relative to the none config."""
+    none_cfg = config_from_values({})
+    for spec in KNOB_SPEC:
+        name = spec["name"]
+        cfg = config_from_values({name: spec["max"]})
+        if spec["max"] == spec["none_value"]:
+            continue  # a knob whose max is itself a no-op can't move anything
+        assert cfg != none_cfg, f"KNOB_SPEC entry {name!r} has no effect on VariationConfig"
 
 
 def test_render_variant_benchmark():

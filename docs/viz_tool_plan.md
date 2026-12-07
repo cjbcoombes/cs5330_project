@@ -25,9 +25,9 @@ goals here are agreed on.
 - Browse and select from a small fixed set of sample images (a few dozen)
   spanning CROHME and HME100K test splits.
 - Draw a custom expression freehand on a canvas as an alternative input.
-- (Future) Configure CROHME-style synthetic rendering options (stroke
-  weight, distortion/noise parameters) when generating an input from
-  InkML, rather than using the default renderer settings.
+- Configure CROHME-style synthetic rendering options (stroke weight,
+  distortion/noise parameters) when generating an input from InkML,
+  rather than using the default renderer settings.
 
 ### Model selection
 - Choose which trained checkpoint to run, including enough metadata about
@@ -77,8 +77,14 @@ goals here are agreed on.
   requires instrumentation that doesn't exist yet (today's forward pass
   doesn't expose them) -- needs its own scoping once attention display is
   prioritized.
-- How much of the "future" CROHME rendering-options feature is worth
-  building now vs. staying out of scope until the main tool is useful.
+- ~~How much of the "future" CROHME rendering-options feature is worth
+  building now vs. staying out of scope until the main tool is useful.~~
+  Resolved: built now. The CROHME->HME100K transfer work needed the same
+  rendering knobs for training-data augmentation anyway, so exposing them
+  in the viz as sliders over an existing, already-tested mechanism was
+  nearly free, and it directly serves this tool's own "what did the model
+  do and why" goal -- seeing a prediction degrade as distortion increases
+  is itself a legible failure case.
 - Whether freehand canvas input needs to match the sample-image
   preprocessing exactly (size, stroke rendering) to give the model a fair
   input, or whether approximate parity is good enough for exploratory use.

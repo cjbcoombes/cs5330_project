@@ -117,6 +117,11 @@ class StrokeCache:
         self.expr_offsets: np.ndarray = data["expr_offsets"]
         self.ids: list[str] = [str(x) for x in data["ids"]]
         self.labels: list[str] = [str(x) for x in data["labels"]]
+        # Built once here rather than linear-scanned per lookup -- the viz
+        # tool's sample ids are InkML stems (`<stem>.png` minus the
+        # extension) and a user dragging sliders expects get_by_id to be
+        # instant, not O(E) per render.
+        self._id_to_idx: dict[str, int] = {expr_id: i for i, expr_id in enumerate(self.ids)}
 
     def __len__(self) -> int:
         return len(self.ids)
@@ -128,6 +133,16 @@ class StrokeCache:
             for s in range(s_lo, s_hi)
         ]
         return strokes, self.labels[idx]
+
+    def get_by_id(self, expr_id: str) -> tuple[list[np.ndarray], str]:
+        """Look up by the InkML stem instead of cache index -- the viz
+        layer only ever has a sample id (a filename stem), never the
+        cache's internal row number, so this is the entry point it uses."""
+        try:
+            idx = self._id_to_idx[expr_id]
+        except KeyError:
+            raise KeyError(f"unknown expression id: {expr_id!r}") from None
+        return self[idx]
 
     @property
     def samples(self) -> list[tuple[str, str]]:

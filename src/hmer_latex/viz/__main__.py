@@ -35,15 +35,31 @@ def main() -> None:
         help="Directory containing one subdirectory per run, each with a best.pt.",
     )
     parser.add_argument(
-        "--sample-root",
-        default=str(_REPO_ROOT / "data" / "processed" / "crohme_test"),
-        help="Directory of sample images + labels.tsv (HMEDataset-style layout).",
+        "--sample-manifest",
+        default=None,
+        help=(
+            "Path to the curated sample manifest (see curated_samples.json / "
+            "scripts/build_viz_samples.py). Defaults to the manifest packaged "
+            "alongside hmer_latex.viz, so this works from an installed package "
+            "with no repo checkout."
+        ),
+    )
+    parser.add_argument(
+        "--data-root",
+        default=str(_REPO_ROOT),
+        help=(
+            "Root that the manifest's 'dir'/'stroke_cache' entries (and every "
+            "checkpoint's stored vocab_path) are resolved against. Defaults to "
+            "the repo root derived from this file's location, not the process "
+            "cwd, so launching from elsewhere still finds data/ and vocab files."
+        ),
     )
     args = parser.parse_args()
 
     app = create_app(
         checkpoint_root=args.checkpoint_root,
-        sample_root=args.sample_root,
+        sample_manifest=args.sample_manifest,
+        data_root=args.data_root,
         device=args.device,
     )
     app.run(host=args.host, port=args.port, debug=False)

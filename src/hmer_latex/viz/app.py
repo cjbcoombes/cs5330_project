@@ -1,4 +1,4 @@
-"""Flask app factory for the HMER viz tool (M2: walking skeleton).
+"""Flask app factory for the HMER viz tool.
 
 Routes are deliberately thin: everything model/vocab/metrics-related lives
 in `hmer_latex.inspect` / `hmer_latex.eval` / `hmer_latex.metrics` (M1), and
@@ -18,13 +18,15 @@ from flask import Flask, jsonify, render_template, request, send_file
 from PIL import Image
 
 from hmer_latex.data.render_inkml import render_strokes
+from hmer_latex.data.variations import KNOB_SPEC, LEVELS, config_from_values, level_values, render_variant
 from hmer_latex.inspect import inspect_image, prepare_image, reduce_attention
 from hmer_latex.metrics import align_tokens
 
 from .registry import ModelRegistry
-from .samples import SampleStore
+from .samples import SampleCatalog
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
+_DEFAULT_SAMPLE_MANIFEST = _PACKAGE_DIR / "curated_samples.json"
 
 
 def _rounded_nested_list(tensor: torch.Tensor, decimals: int = 4) -> list:
@@ -32,6 +34,17 @@ def _rounded_nested_list(tensor: torch.Tensor, decimals: int = 4) -> list:
     attention field in the /api/infer response (reduced and full alike), so
     rounding behavior can't drift between them."""
     return np.round(tensor.detach().cpu().numpy(), decimals).tolist()
+
+
+def _png_data_url(pil_image: Image.Image) -> str:
+    """PIL image -> `data:image/png;base64,...`. Shared tail of
+    `_preprocessed_image_data_url` and `/api/render` -- both end up with a
+    PIL image they just want to hand to the browser, and the base64 encode
+    shouldn't be duplicated between them."""
+    buf = io.BytesIO()
+    pil_image.save(buf, format="PNG")
+    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
 
 
 def _preprocessed_image_data_url(image_tensor: torch.Tensor) -> str:
@@ -49,10 +62,7 @@ def _preprocessed_image_data_url(image_tensor: torch.Tensor) -> str:
     arr = image_tensor.detach().to("cpu").squeeze(0).squeeze(0).clamp(0.0, 1.0).numpy()
     pixels = ((1.0 - arr) * 255.0).round().astype(np.uint8)
     pil_image = Image.fromarray(pixels, mode="L")
-    buf = io.BytesIO()
-    pil_image.save(buf, format="PNG")
-    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
-    return f"data:image/png;base64,{encoded}"
+    return _png_data_url(pil_image)
 
 
 def _strokes_to_arrays(raw_strokes: object) -> list[np.ndarray]:
@@ -83,6 +93,23 @@ def _strokes_to_arrays(raw_strokes: object) -> list[np.ndarray]:
     return arrays
 
 
+def _coerce_seed(raw: object, default: int = 0) -> int:
+    """Best-effort non-negative int(raw), falling back to `default` for
+    anything else -- `np.random.default_rng` only accepts an int (or
+    None), and this is fed straight from a browser's JSON body, so a
+    missing/garbled seed (a string, a float, negative) must degrade to
+    the default rather than raising or poisoning the RNG construction."""
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    if value < 0:
+        return default
+    return value
+
+
 class ApiError(Exception):
     """A clean, intentional 4xx -- as opposed to a bug. Caught by the
     error handler registered in `create_app` and turned into a JSON body
@@ -96,7 +123,8 @@ class ApiError(Exception):
 
 def create_app(
     checkpoint_root: str | Path = "checkpoints",
-    sample_root: str | Path = "data/processed/crohme_test",
+    sample_manifest: str | Path | None = None,
+    data_root: str | Path | None = None,
     device: str = "cpu",
 ) -> Flask:
     app = Flask(
@@ -105,8 +133,11 @@ def create_app(
         static_folder=str(_PACKAGE_DIR / "static"),
     )
 
-    registry = ModelRegistry(checkpoint_root, device=device)
-    samples = SampleStore(sample_root)
+    if sample_manifest is None:
+        sample_manifest = _DEFAULT_SAMPLE_MANIFEST
+
+    registry = ModelRegistry(checkpoint_root, device=device, data_root=data_root)
+    catalog = SampleCatalog(sample_manifest, data_root=data_root)
 
     @app.errorhandler(ApiError)
     def _handle_api_error(err: ApiError):
@@ -124,36 +155,109 @@ def create_app(
     def list_checkpoints():
         return jsonify(registry.list_checkpoints())
 
+    @app.get("/api/sources")
+    def list_sources():
+        return jsonify(catalog.list_sources())
+
     @app.get("/api/samples")
     def list_samples():
-        return jsonify(samples.list_samples())
-
-    @app.get("/api/samples/<sample_id>/image")
-    def sample_image(sample_id: str):
+        source_id = request.args.get("source")
+        if not source_id:
+            raise ApiError("'source' query parameter is required", 400)
         try:
-            path = samples.image_path(sample_id)
+            return jsonify(catalog.list_samples(source_id))
+        except KeyError as e:
+            raise ApiError(str(e), 404) from e
+
+    @app.get("/api/samples/<source_id>/<sample_id>/image")
+    def sample_image(source_id: str, sample_id: str):
+        try:
+            path = catalog.image_path(source_id, sample_id)
         except KeyError as e:
             raise ApiError(str(e), 404) from e
         return send_file(path)
+
+    @app.get("/api/variation_spec")
+    def variation_spec():
+        # Presets are built from LEVELS' own keys (not hardcoded) so a
+        # new level added to variations.LEVELS shows up here for free.
+        return jsonify(
+            {
+                "knobs": list(KNOB_SPEC),
+                "presets": {level: level_values(level) for level in LEVELS},
+            }
+        )
+
+    def _render_variation(source_id: str, sample_id: str, variation: dict, seed: object) -> Image.Image:
+        """Shared by /api/render and /api/infer's variation path. Raises
+        `ApiError` 400 for a source with no stroke cache (named in the
+        message) and 404 for an unknown source/sample."""
+        try:
+            cache = catalog.stroke_cache(source_id)
+        except KeyError as e:
+            message = str(e)
+            # stroke_cache raises KeyError both for an unknown source id
+            # and for a known source that simply has no cache -- only the
+            # latter is a 400 ("this source doesn't support variations");
+            # an unknown source is a 404 like every other unknown-id path.
+            if source_id not in {s["id"] for s in catalog.list_sources()}:
+                raise ApiError(message, 404) from e
+            raise ApiError(f"source {source_id!r} does not support variations", 400) from e
+
+        try:
+            strokes, _label = cache.get_by_id(Path(sample_id).stem)
+        except KeyError as e:
+            raise ApiError(str(e), 404) from e
+
+        cfg = config_from_values(variation)
+        rng = np.random.default_rng(_coerce_seed(seed))
+        return render_variant(strokes, cfg, rng)
+
+    @app.post("/api/render")
+    def render():
+        body = request.get_json(silent=True) or {}
+        source_id = body.get("source")
+        sample_id = body.get("sample_id")
+        variation = body.get("variation") or {}
+        seed = body.get("seed")
+        if not source_id or not sample_id:
+            raise ApiError("'source' and 'sample_id' are required", 400)
+
+        image = _render_variation(source_id, sample_id, variation, seed)
+        return jsonify({"image": _png_data_url(image)})
 
     @app.post("/api/infer")
     def infer():
         body = request.get_json(silent=True) or {}
         checkpoint_id = body.get("checkpoint_id")
+        source_id = body.get("source")
         sample_id = body.get("sample_id")
         raw_strokes = body.get("strokes")
+        variation = body.get("variation") or None
+        seed = body.get("seed")
         if not checkpoint_id:
             raise ApiError("'checkpoint_id' is required", 400)
         if sample_id and raw_strokes is not None:
             raise ApiError("provide exactly one of 'sample_id' or 'strokes', not both", 400)
         if not sample_id and raw_strokes is None:
             raise ApiError("'checkpoint_id' and exactly one of 'sample_id'/'strokes' are required", 400)
+        if sample_id and not source_id:
+            raise ApiError("'source' is required alongside 'sample_id'", 400)
+        if raw_strokes is not None and variation:
+            raise ApiError("'variation' is only valid with 'sample_id', not 'strokes'", 400)
 
         if sample_id:
             try:
-                image, reference_tokens = samples.get_sample(sample_id)
+                catalog_image, reference_tokens = catalog.get_sample(source_id, sample_id)
             except KeyError as e:
                 raise ApiError(str(e), 404) from e
+            if variation:
+                # Re-render the ink through the variation knobs instead of
+                # the plain catalog image -- the label doesn't change when
+                # the ink does, so reference_tokens above still stands.
+                image = _render_variation(source_id, sample_id, variation, seed)
+            else:
+                image = catalog_image
         else:
             stroke_arrays = _strokes_to_arrays(raw_strokes)
             image = render_strokes(stroke_arrays)
@@ -259,6 +363,11 @@ def create_app(
                 "cross_attn_full": cross_attn_full_json,
                 "self_attn_full": self_attn_full_json,
                 "topk": topk_json,
+                # Echoed back so the frontend can tell a varied run from a
+                # plain one without re-deriving it from request state it
+                # may no longer have (e.g. after a Reroll).
+                "variation": variation,
+                "seed": _coerce_seed(seed) if variation else None,
             }
         )
 
