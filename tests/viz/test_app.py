@@ -310,7 +310,7 @@ def test_sample_image_route_unknown_sample_returns_4xx(tmp_path):
 # -- /api/variation_spec -------------------------------------------------
 
 
-def test_variation_spec_has_every_knob_and_preset(tmp_path):
+def test_variation_spec_has_every_knob_and_level(tmp_path):
     app = _build_app(tmp_path, _vocab_path(tmp_path))
     client = app.test_client()
 
@@ -320,9 +320,71 @@ def test_variation_spec_has_every_knob_and_preset(tmp_path):
     assert res.status_code == 200
     knob_names = {knob["name"] for knob in body["knobs"]}
     assert knob_names == {spec["name"] for spec in KNOB_SPEC}
-    assert set(body["presets"].keys()) == set(LEVELS.keys())
+    assert set(body["levels"].keys()) == set(LEVELS.keys())
     for level in LEVELS:
-        assert set(body["presets"][level].keys()) == {spec["name"] for spec in KNOB_SPEC}
+        assert set(body["levels"][level].keys()) == {spec["name"] for spec in KNOB_SPEC}
+
+
+# -- /api/variation_sample -------------------------------------------------
+
+
+def test_variation_sample_happy_path_for_every_level(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    for level in LEVELS:
+        res = client.get(f"/api/variation_sample?level={level}&seed=1")
+        body = res.get_json()
+        assert res.status_code == 200
+        assert body["level"] == level
+        assert body["seed"] == 1
+        assert set(body["values"].keys()) == {spec["name"] for spec in KNOB_SPEC}
+
+
+def test_variation_sample_deterministic_at_fixed_seed(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    a = client.get("/api/variation_sample?level=small&seed=42").get_json()
+    b = client.get("/api/variation_sample?level=small&seed=42").get_json()
+    assert a["values"] == b["values"]
+
+
+def test_variation_sample_different_seeds_differ(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    a = client.get("/api/variation_sample?level=small&seed=1").get_json()
+    b = client.get("/api/variation_sample?level=small&seed=2").get_json()
+    assert a["values"] != b["values"]
+
+
+def test_variation_sample_missing_level_is_400(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    res = client.get("/api/variation_sample?seed=1")
+    assert res.status_code == 400
+    assert "error" in res.get_json()
+
+
+def test_variation_sample_unknown_level_is_400(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    res = client.get("/api/variation_sample?level=extra_large&seed=1")
+    assert res.status_code == 400
+    assert "error" in res.get_json()
+
+
+def test_variation_sample_garbage_seed_is_coerced_not_500(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    res = client.get("/api/variation_sample?level=small&seed=not_a_number")
+    body = res.get_json()
+    assert res.status_code == 200
+    assert body["seed"] == 0
 
 
 # -- /api/render ----------------------------------------------------------

@@ -18,7 +18,14 @@ from flask import Flask, jsonify, render_template, request, send_file
 from PIL import Image
 
 from hmer_latex.data.render_inkml import render_strokes
-from hmer_latex.data.variations import KNOB_SPEC, LEVELS, config_from_values, level_values, render_variant
+from hmer_latex.data.variations import (
+    KNOB_SPEC,
+    LEVELS,
+    VariationConfig,
+    config_from_values,
+    render_variant,
+    sample_values,
+)
 from hmer_latex.inspect import inspect_image, prepare_image, reduce_attention
 from hmer_latex.metrics import align_tokens
 
@@ -110,6 +117,52 @@ def _coerce_seed(raw: object, default: int = 0) -> int:
     return value
 
 
+# KNOB_SPEC name -> the VariationConfig field it reads for /api/variation_spec's
+# `levels` payload. Every range-valued field reports as [lo, hi]; every
+# scalar (amplitude) field reports as-is. truncate_frac_max isn't a
+# VariationConfig field directly -- it's the upper end of truncate_frac
+# (see variations.py's own KNOB_SPEC comment) -- and jpeg_quality needs
+# the None-is-"off" special case, so both are handled by hand below
+# rather than through this table.
+_RANGE_FIELDS = (
+    "rotation_deg",
+    "shear_deg",
+    "aspect_scale",
+    "stroke_width",
+    "target_height",
+    "margin",
+    "opacity",
+    "blur_radius",
+)
+_SCALAR_FIELDS = (
+    "warp_amplitude",
+    "stroke_jitter",
+    "dropout_prob",
+    "truncate_prob",
+    "illumination",
+    "texture_noise",
+)
+
+
+def _level_ranges(level: str) -> dict:
+    """A level's actual knob ranges, in KNOB_SPEC's flat naming -- the
+    `levels` payload /api/variation_spec reports. Range-valued knobs
+    come back as `[lo, hi]`; the 6 amplitude knobs come back as their
+    single scalar value (there is no range to report)."""
+    cfg: VariationConfig = LEVELS[level]
+    ranges: dict = {}
+    for name in _RANGE_FIELDS:
+        lo, hi = getattr(cfg, name)
+        ranges[name] = [lo, hi]
+    for name in _SCALAR_FIELDS:
+        ranges[name] = getattr(cfg, name)
+    ranges["truncate_frac_max"] = cfg.truncate_frac[1]
+    ranges["jpeg_quality"] = (
+        [0, 0] if cfg.jpeg_quality is None else list(cfg.jpeg_quality)
+    )
+    return ranges
+
+
 class ApiError(Exception):
     """A clean, intentional 4xx -- as opposed to a bug. Caught by the
     error handler registered in `create_app` and turned into a JSON body
@@ -179,14 +232,35 @@ def create_app(
 
     @app.get("/api/variation_spec")
     def variation_spec():
-        # Presets are built from LEVELS' own keys (not hardcoded) so a
-        # new level added to variations.LEVELS shows up here for free.
+        # `levels` is built from LEVELS' own keys/fields (not hardcoded)
+        # so a new level added to variations.LEVELS shows up here for
+        # free. Unlike the old `presets` field (which gave each level's
+        # joint-worst-case corner, see level_extremes's docstring for why
+        # that's misleading), this reports each level's actual [lo, hi]
+        # range per range-valued knob, and the scalar value for each
+        # amplitude knob -- the raw training distribution, not a single
+        # point sampled/picked from it. The None/Small/Large buttons
+        # don't read this field at all; they call /api/variation_sample
+        # for an actual draw. This is for a client to show the user
+        # where a dragged slider's value sits relative to what training
+        # draws from, if it chooses to.
         return jsonify(
             {
                 "knobs": list(KNOB_SPEC),
-                "presets": {level: level_values(level) for level in LEVELS},
+                "levels": {level: _level_ranges(level) for level in LEVELS},
             }
         )
+
+    @app.get("/api/variation_sample")
+    def variation_sample():
+        level = request.args.get("level")
+        if not level or level not in LEVELS:
+            raise ApiError(
+                f"'level' query parameter must be one of {sorted(LEVELS)}", 400
+            )
+        seed = _coerce_seed(request.args.get("seed"))
+        values = sample_values(level, np.random.default_rng(seed))
+        return jsonify({"level": level, "seed": seed, "values": values})
 
     def _render_variation(source_id: str, sample_id: str, variation: dict, seed: object) -> Image.Image:
         """Shared by /api/render and /api/infer's variation path. Raises

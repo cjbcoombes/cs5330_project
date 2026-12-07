@@ -10,8 +10,9 @@ from hmer_latex.data.variations import (
     LEVELS,
     VariationConfig,
     config_from_values,
-    level_values,
+    level_extremes,
     render_variant,
+    sample_values,
 )
 
 
@@ -117,20 +118,20 @@ def test_config_from_values_empty_dict_is_none_level():
     assert config_from_values({}) == LEVELS["none"]
 
 
-def test_level_values_round_trip_for_every_level():
+def test_level_extremes_round_trip_for_every_level():
     for level in LEVELS:
-        cfg = config_from_values(level_values(level))
+        cfg = config_from_values(level_extremes(level))
         assert isinstance(cfg, VariationConfig)
-    assert config_from_values(level_values("none")) == LEVELS["none"]
+    assert config_from_values(level_extremes("none")) == LEVELS["none"]
 
 
-def test_none_level_values_matches_render_variant_identity():
+def test_none_level_extremes_matches_render_variant_identity():
     """The headline invariant, reached through the UI mapping this time:
     a slider panel reset to the "none" preset must reproduce bare
     render_strokes exactly, same as LEVELS["none"] does directly."""
     strokes = make_strokes()
     plain = np.asarray(render_strokes(strokes))
-    cfg = config_from_values(level_values("none"))
+    cfg = config_from_values(level_extremes("none"))
     varied = np.asarray(render_variant(strokes, cfg, np.random.default_rng(0)))
     np.testing.assert_array_equal(varied, plain)
 
@@ -159,14 +160,14 @@ def test_config_from_values_garbage_falls_back_to_none_value():
     assert config_from_values({}) == LEVELS["none"]
 
 
-def test_level_values_small_and_large_are_not_the_none_noop():
-    """Regression guard: level_values used to use a midpoint rule, which
+def test_level_extremes_small_and_large_are_not_the_none_noop():
+    """Regression guard: level_extremes used to use a midpoint rule, which
     silently collapsed rotation_deg/shear_deg (symmetric ranges) and
     target_height (midpoint == none_value exactly) back to "none" for
     every level. The preset has to actually move those knobs."""
     none_cfg = LEVELS["none"]
     for level in ("small", "large"):
-        cfg = config_from_values(level_values(level))
+        cfg = config_from_values(level_extremes(level))
         assert cfg != none_cfg
         assert cfg.rotation_deg != none_cfg.rotation_deg
         assert cfg.shear_deg != none_cfg.shear_deg
@@ -174,12 +175,12 @@ def test_level_values_small_and_large_are_not_the_none_noop():
         assert cfg.target_height != none_cfg.target_height
 
 
-def test_large_level_values_render_differs_materially_from_none():
-    """So a future refactor of level_values can't silently re-flatten
+def test_large_level_extremes_render_differs_materially_from_none():
+    """So a future refactor of level_extremes can't silently re-flatten
     the presets: Large has to actually look different from None."""
     strokes = make_strokes()
-    none_cfg = config_from_values(level_values("none"))
-    large_cfg = config_from_values(level_values("large"))
+    none_cfg = config_from_values(level_extremes("none"))
+    large_cfg = config_from_values(level_extremes("large"))
     none_img = np.asarray(
         render_variant(strokes, none_cfg, np.random.default_rng(0)), dtype=np.float32
     )
@@ -206,7 +207,7 @@ def test_jpeg_quality_zero_means_off():
 
 def test_render_variant_determinism_with_values_mapping():
     strokes = make_strokes()
-    cfg = config_from_values(level_values("large"))
+    cfg = config_from_values(level_extremes("large"))
     a = render_variant(strokes, cfg, np.random.default_rng(7))
     b = render_variant(strokes, cfg, np.random.default_rng(7))
     np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
@@ -232,6 +233,115 @@ def test_knob_spec_entries_are_all_honored_by_config_from_values():
         if spec["max"] == spec["none_value"]:
             continue  # a knob whose max is itself a no-op can't move anything
         assert cfg != none_cfg, f"KNOB_SPEC entry {name!r} has no effect on VariationConfig"
+
+
+def test_sample_values_returns_every_knob_and_is_a_valid_config():
+    rng = np.random.default_rng(0)
+    for level in LEVELS:
+        values = sample_values(level, rng)
+        assert set(values.keys()) == {spec["name"] for spec in KNOB_SPEC}
+        cfg = config_from_values(values)
+        assert isinstance(cfg, VariationConfig)
+
+
+def test_sample_values_none_matches_level_extremes_and_round_trips():
+    """A draw from a degenerate range is the no-op, same as the
+    joint-extreme corner -- there's nothing to sample when lo == hi."""
+    rng = np.random.default_rng(0)
+    assert sample_values("none", rng) == level_extremes("none")
+    assert config_from_values(sample_values("none", np.random.default_rng(1))) == LEVELS["none"]
+    assert config_from_values(level_extremes("none")) == LEVELS["none"]
+
+
+def test_sample_values_deterministic_for_same_seed():
+    for level in ("small", "large"):
+        a = sample_values(level, np.random.default_rng(123))
+        b = sample_values(level, np.random.default_rng(123))
+        assert a == b
+
+
+def test_sample_values_different_seeds_differ():
+    for level in ("small", "large"):
+        draws = [sample_values(level, np.random.default_rng(seed)) for seed in range(10)]
+        assert any(draws[i] != draws[0] for i in range(1, len(draws)))
+
+
+def test_sample_values_unknown_level_raises_key_error():
+    import pytest
+
+    with pytest.raises(KeyError):
+        sample_values("not_a_real_level", np.random.default_rng(0))
+
+
+def test_sample_values_every_draw_within_level_range_and_knob_spec_bounds():
+    spec_by_name = {spec["name"]: spec for spec in KNOB_SPEC}
+    for level in LEVELS:
+        cfg = LEVELS[level]
+        for seed in range(50):
+            values = sample_values(level, np.random.default_rng(seed))
+            for name in (
+                "rotation_deg",
+                "shear_deg",
+                "aspect_scale",
+                "stroke_width",
+                "target_height",
+                "margin",
+                "opacity",
+                "blur_radius",
+            ):
+                lo, hi = getattr(cfg, name)
+                assert lo <= values[name] <= hi, f"{level}/{name} draw out of level range"
+                spec = spec_by_name[name]
+                assert spec["min"] <= values[name] <= spec["max"], f"{level}/{name} out of KNOB_SPEC bounds"
+            if cfg.jpeg_quality is not None:
+                lo, hi = cfg.jpeg_quality
+                assert lo <= values["jpeg_quality"] <= hi
+            else:
+                assert values["jpeg_quality"] == 0
+
+
+def test_sample_values_small_draws_span_the_range_not_a_corner():
+    """The regression guard for the original bug: `level_extremes` (the
+    old `level_values`) always returns the joint-worst-case corner, which
+    training essentially never visits (measured: 0 of 20,000 real
+    render_variant draws from LEVELS["small"] reached it). `sample_values`
+    must actually draw from the range -- hitting both halves of a
+    range and averaging near its centre, not piling up at one end."""
+    cfg = LEVELS["small"]
+    rotations = [
+        sample_values("small", np.random.default_rng(seed))["rotation_deg"] for seed in range(500)
+    ]
+    lo, hi = cfg.rotation_deg
+    mid = (lo + hi) / 2
+    below = sum(1 for r in rotations if r < mid)
+    above = sum(1 for r in rotations if r >= mid)
+    assert below > 50, "small rotation_deg draws never hit the lower half of the range"
+    assert above > 50, "small rotation_deg draws never hit the upper half of the range"
+    mean_rotation = sum(rotations) / len(rotations)
+    span = hi - lo
+    assert abs(mean_rotation - mid) < 0.15 * span, (
+        f"mean rotation_deg draw ({mean_rotation:.2f}) is far from the range centre ({mid}); "
+        "looks like a corner, not a distribution"
+    )
+
+    extreme = level_extremes("small")
+    range_knobs = (
+        "rotation_deg",
+        "shear_deg",
+        "aspect_scale",
+        "stroke_width",
+        "target_height",
+        "margin",
+        "opacity",
+        "blur_radius",
+        "jpeg_quality",
+    )
+    for seed in range(200):
+        draw = sample_values("small", np.random.default_rng(seed))
+        assert not all(draw[name] == extreme[name] for name in range_knobs), (
+            f"seed {seed} draw equals level_extremes('small') on every range knob -- "
+            "sample_values is still returning the worst-case corner"
+        )
 
 
 def test_render_variant_benchmark():

@@ -203,6 +203,7 @@
     #variation-panel { background: #f5f5f5; border-radius: 4px; padding: 0.75rem 1rem; }
     #variation-panel > h2 { margin-top: 0; }
     .variation-presets { margin-bottom: 0.6rem; }
+    #variation-regime-label { font-size: 0.8rem; color: #666; font-style: italic; align-self: center; }
     .variation-groups { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 1rem; }
     .variation-group h3 { font-size: 0.8rem; font-weight: 700; text-transform: uppercase; color: #666; margin: 0.4rem 0 0.3rem; }
     .variation-knob-row { display: flex; align-items: center; gap: 0.4rem; margin-bottom: 0.25rem; font-size: 0.8rem; }
@@ -243,6 +244,7 @@
       <button type="button" id="variation-preset-small">Small</button>
       <button type="button" id="variation-preset-large">Large</button>
       <button type="button" id="variation-reset">Reset</button>
+      <span id="variation-regime-label"></span>
     </div>
     <div id="variation-knobs" class="variation-groups"></div>
     <div class="row variation-seed-row">

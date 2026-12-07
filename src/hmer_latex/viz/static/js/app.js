@@ -20,6 +20,7 @@ const variationPresetNoneButton = document.getElementById("variation-preset-none
 const variationPresetSmallButton = document.getElementById("variation-preset-small");
 const variationPresetLargeButton = document.getElementById("variation-preset-large");
 const variationPreview = document.getElementById("variation-preview");
+const variationRegimeLabel = document.getElementById("variation-regime-label");
 const runButton = document.getElementById("run-button");
 const matchIndicator = document.getElementById("match-indicator");
 const errorBox = document.getElementById("error-box");
@@ -64,12 +65,19 @@ let currentStroke = null;
 // so neither needs its own fetch.
 let sourcesCache = [];
 
-// Cached /api/variation_spec response ({knobs, presets}), plus the live
+// Cached /api/variation_spec response ({knobs, levels}), plus the live
 // {knob_name: value} map the sliders write into. `knobValues` always has
 // one entry per spec knob (seeded at each knob's none_value on load), so
 // isVariationDirty/render payloads never have to guard for missing keys.
 let variationSpec = null;
 let knobValues = {};
+// Which level (if any) the current `knobValues` is a /api/variation_sample
+// draw from -- "none" / "small" / "large", or null once the user manually
+// drags a slider (at that point the values are no longer a draw from any
+// level's distribution, just an arbitrary point). Drives the one-line
+// regime label ("small draw (seed 1234)" / "manual") and what Reroll
+// re-draws.
+let activeLevel = null;
 // Debounced /api/render guard: each render request captures the counter
 // value at send time, and a response is only applied if the counter
 // hasn't moved on -- i.e. a newer request wasn't issued while this one
@@ -391,6 +399,7 @@ async function loadVariationSpec() {
     knobValues[knob.name] = knob.none_value;
   }
   buildVariationPanel();
+  updateVariationRegimeLabel();
 }
 
 // jpeg_quality's UI value isn't its config value -- 0 means "skip the
@@ -428,6 +437,11 @@ function buildKnobRow(knob) {
     const value = Number(input.value);
     knobValues[knob.name] = value;
     readout.textContent = formatKnobReadout(knob, value);
+    // A manually dragged slider is no longer a draw from any level's
+    // distribution -- clear the active-level tracking so the regime
+    // label reads "manual" instead of a now-stale level/seed.
+    activeLevel = null;
+    updateVariationRegimeLabel();
     scheduleVariationPreviewUpdate();
   });
 
@@ -459,8 +473,8 @@ function buildVariationPanel() {
   }
 }
 
-// Writes `values` (a flat {knob_name: value} dict -- a preset, or every
-// knob's none_value for Reset) into both `knobValues` and the live
+// Writes `values` (a flat {knob_name: value} dict -- a level draw, or
+// every knob's none_value for Reset) into both `knobValues` and the live
 // slider/readout DOM, then re-renders the preview.
 function setKnobValues(values) {
   for (const knob of variationSpec.knobs) {
@@ -473,6 +487,39 @@ function setKnobValues(values) {
     if (readout) readout.textContent = formatKnobReadout(knob, value);
   }
   scheduleVariationPreviewUpdate();
+}
+
+// One compact line naming the regime the sliders currently reflect:
+// "<level> draw (seed <seed>)" after a preset/reroll draw, "manual" once
+// a slider's been hand-dragged (activeLevel === null), or blank before
+// the panel's ever been touched.
+function updateVariationRegimeLabel() {
+  if (!variationRegimeLabel) return;
+  if (activeLevel) {
+    variationRegimeLabel.textContent = `${activeLevel} draw (seed ${variationSeedInput.value})`;
+  } else {
+    variationRegimeLabel.textContent = "manual";
+  }
+}
+
+// Fetches a fresh draw from `level`'s actual training ranges at the
+// given `seed` (the sampling counterpart to the old client-side
+// `variationSpec.presets[level]` extreme-corner lookup) and writes it
+// into the sliders. Tracks `activeLevel` so Reroll knows what to
+// re-draw and the regime label stays honest.
+async function applyLevelSample(level, seed) {
+  const res = await fetch(
+    `/api/variation_sample?level=${encodeURIComponent(level)}&seed=${encodeURIComponent(seed)}`
+  );
+  const body = await res.json();
+  if (!res.ok) {
+    showError(body.error || `variation_sample failed (${res.status})`);
+    return;
+  }
+  activeLevel = level;
+  variationSeedInput.value = String(body.seed);
+  setKnobValues(body.values);
+  updateVariationRegimeLabel();
 }
 
 // "Dirty" = at least one knob differs from its none_value -- the signal
@@ -977,19 +1024,52 @@ sampleSelect.addEventListener("change", () => {
 });
 runButton.addEventListener("click", runInference);
 
-variationPresetNoneButton.addEventListener("click", () => setKnobValues(variationSpec.presets.none));
-variationPresetSmallButton.addEventListener("click", () => setKnobValues(variationSpec.presets.small));
-variationPresetLargeButton.addEventListener("click", () => setKnobValues(variationSpec.presets.large));
+variationPresetNoneButton.addEventListener("click", () => {
+  applyLevelSample("none", Number(variationSeedInput.value) || 0).catch((err) => showError(String(err)));
+});
+variationPresetSmallButton.addEventListener("click", () => {
+  applyLevelSample("small", Number(variationSeedInput.value) || 0).catch((err) => showError(String(err)));
+});
+variationPresetLargeButton.addEventListener("click", () => {
+  applyLevelSample("large", Number(variationSeedInput.value) || 0).catch((err) => showError(String(err)));
+});
 variationResetButton.addEventListener("click", () => {
   const noneValues = {};
   for (const knob of variationSpec.knobs) noneValues[knob.name] = knob.none_value;
+  activeLevel = null;
+  updateVariationRegimeLabel();
   setKnobValues(noneValues);
 });
+// Reroll walks the actual training distribution: when a level is active,
+// a new seed re-draws THAT level's sample (the behavioral heart of this
+// fix -- previously every preset click/reroll just re-displayed the same
+// fixed worst-case corner, since the range knobs weren't sampled at all).
+// With no active level (manual sliders, or before any preset's been
+// clicked), Reroll only changes the seed that the *amplitude* knobs'
+// stochastic stages (warp/jitter/dropout/truncation/illumination/
+// texture/jpeg) consume inside render_variant, same as before.
 variationRerollButton.addEventListener("click", () => {
-  variationSeedInput.value = String(Math.floor(Math.random() * 1_000_000_000));
-  scheduleVariationPreviewUpdate();
+  const seed = Math.floor(Math.random() * 1_000_000_000);
+  variationSeedInput.value = String(seed);
+  if (activeLevel) {
+    applyLevelSample(activeLevel, seed).catch((err) => showError(String(err)));
+  } else {
+    scheduleVariationPreviewUpdate();
+  }
 });
-variationSeedInput.addEventListener("input", scheduleVariationPreviewUpdate);
+variationSeedInput.addEventListener("input", () => {
+  // A manually typed seed, same as Reroll, re-draws the active level at
+  // the new seed rather than leaving stale knob values paired with a
+  // seed that no longer produced them.
+  if (activeLevel) {
+    applyLevelSample(activeLevel, Number(variationSeedInput.value) || 0).catch((err) =>
+      showError(String(err))
+    );
+  } else {
+    updateVariationRegimeLabel();
+    scheduleVariationPreviewUpdate();
+  }
+});
 
 drawCanvas.addEventListener("pointerdown", handlePointerDown);
 drawCanvas.addEventListener("pointermove", handlePointerMove);

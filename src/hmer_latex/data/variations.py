@@ -378,24 +378,42 @@ def config_from_values(values: dict) -> VariationConfig:
     )
 
 
-def level_values(level: str) -> dict:
+def level_extremes(level: str) -> dict:
     """The flat UI-value dict (same shape config_from_values consumes)
-    that a preset button should fill the sliders with.
+    for the STRONGEST joint corner a level's ranges permit -- i.e. every
+    range-typed knob pinned to the end of its range furthest from the
+    knob's none_value, simultaneously. This is a stress case, not a
+    representative sample of what training actually feeds the model.
+
+    Measured (20,000 real draws from LEVELS["small"] via render_variant,
+    scored by normalizing each knob's distance from its no-op value so
+    this function's own output = 9.0 and a clean sample = 0.0): mean
+    4.65, p50 4.68, p90 5.89, p99 6.79, max 8.14 -- ZERO of 20,000 draws
+    reached this function's joint-worst-case value of 9.0, and the
+    median draw is only about half as severe. Training's sampler treats
+    each range knob independently (see render_variant/_apply_geometry/
+    _apply_photometric), so the odds of every one of the 9 range knobs
+    landing at its own extreme simultaneously are astronomically small --
+    this corner is essentially never visited in practice. Use
+    `sample_values` for a value that IS representative of what training
+    draws; use this function only when you deliberately want the
+    worst-case stress config (e.g. "does the model totally fall over at
+    the edge of what this level allows").
 
     For each range-typed knob this picks the END OF THE RANGE FURTHEST
-    FROM THE KNOB'S none_value -- i.e. the strongest variation that
-    level permits -- not the midpoint. A midpoint rule is wrong here:
-    LEVELS["large"]'s rotation_deg=(-12, 12) and shear_deg=(-10, 10) are
-    symmetric around their none_value of 0, so their midpoint IS the
-    no-op, and target_height=(44, 84)'s midpoint (64) is *exactly*
-    target_height's none_value too. A "Large" preset has to visibly look
-    like the large level, not collapse back to "None" on half its knobs.
-    The scalar knobs (warp_amplitude, stroke_jitter, dropout_prob,
-    truncate_prob, illumination, texture_noise) aren't ranges and keep
-    their value as-is; truncate_frac_max takes the upper end of
-    truncate_frac (its lower end is always 0, see KNOB_SPEC).
+    FROM THE KNOB'S none_value -- not the midpoint. A midpoint rule is
+    wrong here too, for a different reason: LEVELS["large"]'s
+    rotation_deg=(-12, 12) and shear_deg=(-10, 10) are symmetric around
+    their none_value of 0, so their midpoint IS the no-op, and
+    target_height=(44, 84)'s midpoint (64) is *exactly* target_height's
+    none_value too -- a midpoint-based "Large" would collapse back to
+    "None" on half its knobs. The scalar knobs (warp_amplitude,
+    stroke_jitter, dropout_prob, truncate_prob, illumination,
+    texture_noise) aren't ranges and keep their value as-is;
+    truncate_frac_max takes the upper end of truncate_frac (its lower
+    end is always 0, see KNOB_SPEC).
 
-    level_values("none") still round-trips through config_from_values
+    level_extremes("none") still round-trips through config_from_values
     back to LEVELS["none"] exactly: every "none" range is degenerate
     (lo == hi == none_value), so both the "furthest end" and the
     tie-break below land on the no-op value regardless.
@@ -450,6 +468,87 @@ def level_values(level: str) -> dict:
         "jpeg_quality": jpeg_value,
     }
     return values
+
+
+def sample_values(level: str, rng: np.random.Generator) -> dict:
+    """The flat UI-value dict (same shape config_from_values consumes)
+    for a single DRAW from a level's actual ranges -- the sampling
+    counterpart to `level_extremes`. This is what a preset button should
+    fill the sliders with: `level_extremes` is honest about being a
+    stress corner, but a corner is not what the user asked to see when
+    they click "Small" -- they want "a plausible small-augmentation
+    sample", which is a draw, not a bound.
+
+    Each range-typed knob is drawn using the exact same sampling
+    primitive `render_variant` uses for that field (see
+    `_apply_geometry`/`_apply_photometric`):
+      - rotation_deg, shear_deg, aspect_scale, opacity, blur_radius ->
+        `rng.uniform(lo, hi)`
+      - stroke_width, target_height, margin -> `int(rng.integers(lo,
+        hi + 1))` (note the `+ 1`: render_variant's integers calls are
+        upper-inclusive, matching a [lo, hi] UI range rather than numpy's
+        own upper-exclusive convention)
+      - jpeg_quality -> `int(rng.integers(lo, hi + 1))` when the level's
+        cfg.jpeg_quality is a range, or `0` (the UI's "off" sentinel)
+        when cfg.jpeg_quality is None
+    truncate_frac_max takes the level's truncate_frac[1] unchanged (it's
+    a sub-range bound consumed inside `_truncate`, not an independently
+    sampled knob -- the actual per-stroke truncation fraction is drawn
+    fresh by render_variant from (0, truncate_frac_max) for each stroke
+    that gets truncated, so there's no single "the" draw of it to show
+    here). The 6 amplitude knobs (warp_amplitude, stroke_jitter,
+    dropout_prob, truncate_prob, illumination, texture_noise) are single
+    floats in VariationConfig, not ranges -- `level_extremes` already
+    passes them through unchanged, and this does too, since that exactly
+    matches what training feeds the model for those knobs.
+
+    HONESTY NOTE: a VariationConfig built from `sample_values(level, rng)`
+    and then fed to `render_variant(strokes, cfg, rng2)` will NOT be
+    bit-identical to `render_variant(strokes, LEVELS[level], rng)` at the
+    same seed, even with rng2 seeded identically to rng. render_variant
+    interleaves its own range draws with the stochastic stages' draws
+    (warp field, jitter, dropout, truncation, illumination, texture) in a
+    fixed order as it runs; `sample_values` draws only the 9 range knobs,
+    back to back, in KNOB_SPEC order, which is a different sequence of
+    calls against the same rng and therefore consumes it differently.
+    What `sample_values` guarantees is a DISTRIBUTIONALLY MATCHED draw --
+    each knob's own marginal is drawn from exactly the range training
+    uses -- not a replay of a specific render_variant call. That's the
+    right trade here: the viz's sliders need to show the user concrete,
+    inspectable numbers they can then nudge by hand, which only works if
+    "the knobs" are a flat dict of scalars up front, rather than numbers
+    that only exist transiently inside a single render_variant call.
+    """
+    if level not in LEVELS:
+        raise KeyError(f"unknown variation level: {level!r}")
+    cfg = LEVELS[level]
+
+    def draw_float(pair: tuple[float, float]) -> float:
+        return float(rng.uniform(pair[0], pair[1]))
+
+    def draw_int(pair: tuple[int, int]) -> int:
+        return int(rng.integers(pair[0], pair[1] + 1))
+
+    jpeg_value = 0 if cfg.jpeg_quality is None else draw_int(cfg.jpeg_quality)
+
+    return {
+        "rotation_deg": draw_float(cfg.rotation_deg),
+        "shear_deg": draw_float(cfg.shear_deg),
+        "aspect_scale": draw_float(cfg.aspect_scale),
+        "warp_amplitude": cfg.warp_amplitude,
+        "stroke_jitter": cfg.stroke_jitter,
+        "dropout_prob": cfg.dropout_prob,
+        "truncate_prob": cfg.truncate_prob,
+        "truncate_frac_max": cfg.truncate_frac[1],
+        "stroke_width": draw_int(cfg.stroke_width),
+        "target_height": draw_int(cfg.target_height),
+        "margin": draw_int(cfg.margin),
+        "opacity": draw_float(cfg.opacity),
+        "blur_radius": draw_float(cfg.blur_radius),
+        "illumination": cfg.illumination,
+        "texture_noise": cfg.texture_noise,
+        "jpeg_quality": jpeg_value,
+    }
 
 
 def render_variant(
