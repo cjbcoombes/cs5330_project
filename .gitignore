@@ -10,6 +10,7 @@ data/raw/
 data/processed/
 checkpoints/
 runs/
+logs/
 
 # Notebooks: keep .ipynb but strip large outputs if needed later
 .ipynb_checkpoints/
