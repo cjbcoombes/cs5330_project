@@ -2,7 +2,7 @@
 
 Owner: Lon ("back-half").
 
-Two implementations, same interface (images (B, 1, H, W) -> features
+Three implementations, same interface (images (B, 1, H, W) -> features
 (B, C, H', W')), so model.py can swap one for the other without touching
 the decoder:
 
@@ -14,6 +14,10 @@ the decoder:
 - DenseNetEncoder: the architecture from the proposal, follows WAP / BTTR
   -- a few dense blocks with transition (pooling) layers between them, no
   final classification head. Build this once the MVP loop works.
+- RowLSTMEncoder: the encoder from im2markup (Deng et al. 2017) -- a plain
+  CNN, then a bidirectional LSTM run along each row of the feature grid
+  (with a trainable initial state per row) so the encoder can localize
+  symbols along the row.
 """
 
 from __future__ import annotations
@@ -23,15 +27,11 @@ from torch import nn
 
 
 class SimpleCNNEncoder(nn.Module):
-    """(B, 1, H, W) -> (B, C, H', W')"""
+    """MVP encoder: plain conv/pool stack, no dense blocks."""
 
-    # Four stride-2 convs plus one stride-2 pool. HMERModel reads this to
-    # downsample the image padding mask to the feature grid, so it has to
-    # match `body` -- if you change the strides, change this.
     total_stride = 32
 
     def __init__(self, in_channels: int = 1, out_channels: int = 64):
-        """(B, 1, H, W) -> (B, C, H', W')"""
         super().__init__()
 
         self.body = nn.Sequential(
@@ -106,8 +106,6 @@ class DenseNetEncoder(nn.Module):
     from HMERModel), a 1x1 conv projects to it.
     """
 
-    # Stem conv /2 + stem maxpool /2, then two transition avg-pools /2.
-    # Read by HMERModel to downsample the image padding mask; keep in sync.
     total_stride = 16
 
     def __init__(
@@ -150,3 +148,102 @@ class DenseNetEncoder(nn.Module):
         x = self.stages(x)
         x = self.post_norm(x)
         return self.proj(x)
+
+
+def _im2markup_cnn(in_channels: int) -> nn.Sequential:
+    """Fine-feature CNN from Table 1 of Deng et al. 2017, 512 output channels.
+
+    Table 1 is listed output-first; this is the input-first order. It doesn't
+    list activations; the original model uses ReLU. Downsamples 8x in both
+    directions. The paper's last conv is unpadded (p:0), which would shrink the
+    grid to H/8 - 2; it's padded here so the grid is exactly H/8 x W/8 and lines
+    up with HMERModel.memory_pad_mask.
+    """
+    return nn.Sequential(
+        nn.Conv2d(in_channels, 64, 3, 1, 1),
+        nn.ReLU(inplace=True),
+        nn.MaxPool2d((2, 2), (2, 2)),
+
+        nn.Conv2d(64, 128, 3, 1, 1),
+        nn.ReLU(inplace=True),
+        nn.MaxPool2d((2, 2), (2, 2)),
+
+        nn.Conv2d(128, 256, 3, 1, 1),
+        nn.BatchNorm2d(256),
+        nn.ReLU(inplace=True),
+
+        nn.Conv2d(256, 256, 3, 1, 1),
+        nn.ReLU(inplace=True),
+        nn.MaxPool2d((1, 2), (1, 2)),
+
+        nn.Conv2d(256, 512, 3, 1, 1),
+        nn.BatchNorm2d(512),
+        nn.ReLU(inplace=True),
+        nn.MaxPool2d((2, 1), (2, 1)),
+
+        nn.Conv2d(512, 512, 3, 1, 1),
+        nn.BatchNorm2d(512),
+        nn.ReLU(inplace=True),
+    )
+
+
+class RowLSTMEncoder(nn.Module):
+    """The im2markup encoder (Deng et al. 2017): CNN, then a BiLSTM along each row.
+
+    Each row of the grid is run through a bidirectional LSTM, and the
+    paper's trainable initial hidden state per row (its "positional embeddings")
+    is a learned (h0, c0) for each row index and direction.
+
+    The natural output is 2 * hidden_size channels (512 with the paper's 256).
+    If out_channels is anything else (e.g. d_model from HMERModel), a 1x1 conv
+    projects to it.
+    """
+
+    total_stride = 8
+
+    def __init__(
+        self,
+        in_channels: int = 1,
+        hidden_size: int = 256,
+        out_channels: int = 512,
+        num_layers: int = 1,
+        dropout: float = 0.0,
+        max_rows: int = 64,
+    ):
+        super().__init__()
+        self.cnn = _im2markup_cnn(in_channels)
+        self.lstm = nn.LSTM(
+            512,
+            hidden_size,
+            num_layers=num_layers,
+            batch_first=True,
+            bidirectional=True,
+            dropout=dropout if num_layers > 1 else 0.0,
+        )
+
+        self.num_layers = num_layers
+        self.max_rows = max_rows
+        shape = (max_rows, 2 * num_layers, hidden_size)
+        self.init_h = nn.Parameter(torch.randn(shape) * 0.1)
+        self.init_c = nn.Parameter(torch.randn(shape) * 0.1)
+
+        natural = 2 * hidden_size
+        self.proj = nn.Identity() if out_channels == natural else nn.Conv2d(natural, out_channels, 1)
+        self.out_channels = out_channels
+
+    def forward(self, images: torch.Tensor) -> torch.Tensor:
+        """images: (B, 1, H, W) -> features: (B, out_channels, H', W')"""
+        x = self.cnn(images)  # (B, 512, H', W')
+        B, C, H, W = x.shape
+        assert H <= self.max_rows, f"{H} feature rows > max_rows={self.max_rows}"
+
+        rows = x.permute(0, 2, 3, 1).reshape(B * H, W, C)  # each row is one sequence
+
+        def init(p: torch.Tensor) -> torch.Tensor:
+            # (H, layers*2, hid) -> (layers*2, B*H, hid)
+            p = p[:H].unsqueeze(0).expand(B, -1, -1, -1).reshape(B * H, -1, p.shape[-1])
+            return p.permute(1, 0, 2).contiguous()
+
+        out, _ = self.lstm(rows, (init(self.init_h), init(self.init_c)))
+        out = out.reshape(B, H, W, -1).permute(0, 3, 1, 2).contiguous()
+        return self.proj(out)
