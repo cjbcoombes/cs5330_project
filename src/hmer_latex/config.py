@@ -290,6 +290,40 @@ PRESETS: dict[str, dict] = {
         "train.epochs": 60,
         "train.run_name": "bttr_run1",
     },
+    "bttr_run2": {
+        # bttr_run1 corrected: that run was named after BTTR but never set
+        # train.bidirectional (see the long comment above the xfer2_* block
+        # for how that was discovered). This preset is identical to
+        # bttr_run1 in every other respect -- same architecture, same
+        # batch_size/lr/warmup_steps, same CROHME split, same vocab.json
+        # (which already has <sos_r2l>, checked) -- so a scratch3-vs-run2
+        # delta isolates the bidirectional decoder's contribution rather
+        # than confounding it with an architecture or data change.
+        #
+        # beam_width is left at 1 (greedy) here, deliberately not 5: per the
+        # cost note above the xfer2_* block, bidirectional *training* is
+        # cheap (~1.07x) but beam_width only affects the final scoring pass
+        # inside train.py, not training itself, so it has no reason to
+        # differ from bttr_run1's implicit default. scripts/bttr_eval.sbatch
+        # is what applies beam_width=5 to both checkpoints afterward, so the
+        # beam-5 comparison happens at eval time under identical settings
+        # rather than being baked into training.
+        "data.batch_size": 256,
+        "data.num_workers": 8,
+        "model.growth_rate": 24,
+        "model.encoder_layers": 16,
+        "model.d_model": 256,
+        "model.nhead": 8,
+        "model.num_decoder_layers": 3,
+        "model.dim_feedforward": 1024,
+        "model.dropout": 0.3,
+        "train.lr": 8.5e-4,
+        "train.warmup_steps": 64,
+        "train.epochs": 60,
+        "train.bidirectional": True,
+        "train.beam_width": 1,
+        "train.run_name": "bttr_run2",
+    },
     # --- CROHME -> HME100K transfer experiment (see the plan doc). Four
     # arms that differ only in pretrain initialization, with an identical
     # finetune phase. All seven presets below use the union vocab (187
