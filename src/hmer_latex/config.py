@@ -472,4 +472,186 @@ PRESETS: dict[str, dict] = {
         "train.init_from": "checkpoints/xfer_pre_large/best.pt",
         "train.run_name": "xfer_ft_large",
     },
+    # --- Round 2 of the CROHME -> HME100K transfer experiment. Drops the
+    # "large" arm (its pretrain never fit its own task -- train token_acc
+    # capped at 82% because `large`'s per-stroke dropout_prob=0.08 /
+    # truncate_prob=0.12 damage the ink of ~83% of samples while leaving
+    # the label unchanged, which is label noise, not regularization) and
+    # spends the freed budget on three paired seeds instead.
+    #
+    # Round 1 measured timings (logs/xfer_{pretrain_12448538,finetune_12448539}.log,
+    # per-epoch from TensorBoard wall_time deltas) replace the smoke-test
+    # projections that sized round 1, which were 1.8-4.4x too pessimistic:
+    #   pretrain epoch   plain 11.8s   small 17.0s   (at batch_size=256, 47 batches)
+    #   finetune epoch   scratch 12.3s plain 11.0s   small 11.5s  (64, 79 batches)
+    #   startup 20s warm / 200s on the first arm of a job (cold OS page cache)
+    #   full val+test scoring   CROHME 40s   HME100K 90s
+    #
+    # Two deliberate changes from round 1, both about the checkpoint
+    # selector (see the plan doc):
+    #
+    # 1. train.val_exprate_samples is raised from the 512 default to each
+    #    split's full size (CROHME val 1702, HME100K val 2000). At 512 the
+    #    per-epoch ExpRate has a binomial SE of ~2.2pp, which is larger
+    #    than the between-arm differences being measured (round 1's spread
+    #    was 2.3pp) -- the per-epoch curves were almost pure noise, and
+    #    `best.pt` was effectively chosen at random from a ~30-epoch
+    #    plateau whose top 10 epochs spanned only 0.4-0.6pp. Costs ~4s and
+    #    ~3.9s per epoch respectively.
+    #
+    # 2. The finetune arms init from the pretrain run's **last.pt**, not
+    #    best.pt. Pretrain best.pt is selected on *clean* CROHME val
+    #    ExpRate, which is the wrong distribution for judging a transfer
+    #    init (and for the varied arms it isn't even the training
+    #    distribution); round 1's picks were epoch 46/60 and 40/60. With
+    #    the cosine annealed to zero, last.pt is a well-defined endpoint
+    #    with no selection bias. Do NOT "fix" these back to best.pt.
+    #
+    # train.epochs: pretrain 60 -> 80, finetune held at 100. The finetune
+    # budget is deliberately NOT raised -- round 1 ended every arm at train
+    # token_acc >= 98.9% / train loss <= 0.035 on 5000 samples, i.e. fully
+    # memorized, with best val ExpRate at epochs 57-97 and endpoints equal
+    # or slightly worse. More finetune epochs only deepen that. Pretrain
+    # 150 is motivated for the `small` arm specifically, which redraws its
+    # on-the-fly variation every epoch (so extra epochs are genuinely new
+    # data) and sat at 92.7% train token_acc against a ~97% label-noise
+    # ceiling; for `plain` (variation_level=none, byte-identical images
+    # every epoch) the extra epochs are expected to do little. 80 rather
+    # than the 150 first drafted: both arms' CROHME val loss was already
+    # flat over round 1's last 10 epochs, so the evidence for a big bump is
+    # weak, and the ~2.2h reclaimed across three seeds buys the
+    # train_limit data-scaling curve instead. Note this
+    # makes round 2's pretrain arms NOT comparable to round 1's -- the
+    # cosine anneals over epochs * len(train_dl), so changing epochs
+    # changes the whole LR trajectory. Round 2 is a self-contained
+    # replacement, not an extension.
+    #
+    # Per-seed runs come from --set at submit time, not from more presets:
+    #   --preset xfer2_pre_small --set train.seed=$S \
+    #       train.run_name=xfer2_pre_small_s$S
+    #   --preset xfer2_ft_small  --set train.seed=$S \
+    #       train.run_name=xfer2_ft_small_s$S \
+    #       train.init_from=checkpoints/xfer2_pre_small_s$S/last.pt
+    # The init_from paths below name the _s0 run so that a bare
+    # `--preset xfer2_ft_small` is still a valid seed-0 run rather than
+    # silently training from scratch; scripts/xfer2_finetune.sbatch
+    # overrides them for every seed. data.train_limit_seed stays at its
+    # 1234 default (independent of train.seed) so all arms and all seeds
+    # score the same 5000-sample HME100K subsample.
+    "xfer2_pre_plain": {
+        "data.vocab_path": "data/processed/vocab_union.json",
+        "data.train_source": "strokes",
+        "data.stroke_cache": "data/processed/crohme_strokes_train.npz",
+        "data.variation_level": "none",
+        "data.val_dir": "data/processed/crohme_val",
+        "data.test_dir": "data/processed/crohme_test",
+        "data.batch_size": 256,
+        "data.num_workers": 8,
+        "model.growth_rate": 24,
+        "model.encoder_layers": 16,
+        "model.d_model": 256,
+        "model.nhead": 8,
+        "model.num_decoder_layers": 3,
+        "model.dim_feedforward": 1024,
+        "model.dropout": 0.3,
+        "train.lr": 8.5e-4,
+        "train.warmup_steps": 64,
+        "train.epochs": 80,
+        "train.val_exprate_samples": 1702,
+        "train.run_name": "xfer2_pre_plain",
+    },
+    "xfer2_pre_small": {
+        "data.vocab_path": "data/processed/vocab_union.json",
+        "data.train_source": "strokes",
+        "data.stroke_cache": "data/processed/crohme_strokes_train.npz",
+        "data.variation_level": "small",
+        "data.val_dir": "data/processed/crohme_val",
+        "data.test_dir": "data/processed/crohme_test",
+        "data.batch_size": 256,
+        "data.num_workers": 8,
+        "model.growth_rate": 24,
+        "model.encoder_layers": 16,
+        "model.d_model": 256,
+        "model.nhead": 8,
+        "model.num_decoder_layers": 3,
+        "model.dim_feedforward": 1024,
+        "model.dropout": 0.3,
+        "train.lr": 8.5e-4,
+        "train.warmup_steps": 64,
+        "train.epochs": 80,
+        "train.val_exprate_samples": 1702,
+        "train.run_name": "xfer2_pre_small",
+    },
+    "xfer2_ft_scratch": {
+        "data.vocab_path": "data/processed/vocab_union.json",
+        "data.train_source": "images",
+        "data.train_dir": "data/processed/hme100k_train",
+        "data.val_dir": "data/processed/hme100k_val",
+        "data.test_dir": "data/processed/hme100k_test",
+        "data.train_limit": 5000,
+        "data.augment": True,
+        "data.batch_size": 64,
+        "data.num_workers": 8,
+        "model.growth_rate": 24,
+        "model.encoder_layers": 16,
+        "model.d_model": 256,
+        "model.nhead": 8,
+        "model.num_decoder_layers": 3,
+        "model.dim_feedforward": 1024,
+        "model.dropout": 0.3,
+        "train.lr": 4.2e-4,
+        "train.warmup_steps": 100,
+        "train.epochs": 100,
+        "train.val_exprate_samples": 2000,
+        "train.init_from": "",
+        "train.run_name": "xfer2_ft_scratch",
+    },
+    "xfer2_ft_plain": {
+        "data.vocab_path": "data/processed/vocab_union.json",
+        "data.train_source": "images",
+        "data.train_dir": "data/processed/hme100k_train",
+        "data.val_dir": "data/processed/hme100k_val",
+        "data.test_dir": "data/processed/hme100k_test",
+        "data.train_limit": 5000,
+        "data.augment": True,
+        "data.batch_size": 64,
+        "data.num_workers": 8,
+        "model.growth_rate": 24,
+        "model.encoder_layers": 16,
+        "model.d_model": 256,
+        "model.nhead": 8,
+        "model.num_decoder_layers": 3,
+        "model.dim_feedforward": 1024,
+        "model.dropout": 0.3,
+        "train.lr": 4.2e-4,
+        "train.warmup_steps": 100,
+        "train.epochs": 100,
+        "train.val_exprate_samples": 2000,
+        "train.init_from": "checkpoints/xfer2_pre_plain_s0/last.pt",
+        "train.run_name": "xfer2_ft_plain",
+    },
+    "xfer2_ft_small": {
+        "data.vocab_path": "data/processed/vocab_union.json",
+        "data.train_source": "images",
+        "data.train_dir": "data/processed/hme100k_train",
+        "data.val_dir": "data/processed/hme100k_val",
+        "data.test_dir": "data/processed/hme100k_test",
+        "data.train_limit": 5000,
+        "data.augment": True,
+        "data.batch_size": 64,
+        "data.num_workers": 8,
+        "model.growth_rate": 24,
+        "model.encoder_layers": 16,
+        "model.d_model": 256,
+        "model.nhead": 8,
+        "model.num_decoder_layers": 3,
+        "model.dim_feedforward": 1024,
+        "model.dropout": 0.3,
+        "train.lr": 4.2e-4,
+        "train.warmup_steps": 100,
+        "train.epochs": 100,
+        "train.val_exprate_samples": 2000,
+        "train.init_from": "checkpoints/xfer2_pre_small_s0/last.pt",
+        "train.run_name": "xfer2_ft_small",
+    },
 }
