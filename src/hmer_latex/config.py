@@ -560,6 +560,36 @@ PRESETS: dict[str, dict] = {
     # changes the whole LR trajectory. Round 2 is a self-contained
     # replacement, not an extension.
     #
+    # 3. train.bidirectional=True and train.beam_width=5. Both were OFF for
+    #    every run in rounds 0-1 -- no preset had ever set either, including
+    #    bttr_run1, which is named after a method whose defining
+    #    contribution is the bidirectional decoder. So every number from
+    #    those rounds is greedy, unidirectional, which is part of why they
+    #    sit low against published HME100K results.
+    #
+    #    Cost, measured: bidirectional *training* is nearly free (1.07x on
+    #    the images path, 1.04x on strokes -- one shared image encode plus a
+    #    second pass through a 3-layer d_model=256 decoder, trivial beside
+    #    the 16-layer DenseNet encoder). Beam search is not: relative to
+    #    greedy, eval costs 1.9x at beam 3, 3.0x at beam 5, and 5.8x at
+    #    beam 5 + bidirectional fusion (generate() runs _beam_search twice).
+    #    beam_width affects ONLY train.py::score_best_checkpoint's final
+    #    val/test pass -- the per-epoch ExpRate is hardcoded greedy/L2R --
+    #    so raising it costs nothing per epoch.
+    #
+    #    Consequence to keep in mind: checkpoint selection still happens on
+    #    greedy quick-val while the reported number is beam-5 fused, so the
+    #    selector and the headline metric disagree on decode strategy. That
+    #    is harmless here only because round 2 reports last.pt (see 2).
+    #
+    #    This makes round 2 non-comparable to round 1 and to bttr_run1, and
+    #    not only cosmetically: a stronger decoder may absorb some of what
+    #    the pretrained encoder was contributing, so the pretraining gap
+    #    could legitimately shrink. Round 1's corrected last.pt table
+    #    (scratch 43.30 / plain 46.73 / small 45.99 / large 43.09 on
+    #    HME100K test, greedy, n=1 seed) stands as the unidirectional
+    #    result; do not pool the two rounds.
+    #
     # Per-seed runs come from --set at submit time, not from more presets:
     #   --preset xfer2_pre_small --set train.seed=$S \
     #       train.run_name=xfer2_pre_small_s$S
@@ -592,6 +622,8 @@ PRESETS: dict[str, dict] = {
         "train.warmup_steps": 64,
         "train.epochs": 80,
         "train.val_exprate_samples": 1702,
+        "train.bidirectional": True,
+        "train.beam_width": 5,
         "train.run_name": "xfer2_pre_plain",
     },
     "xfer2_pre_small": {
@@ -614,6 +646,8 @@ PRESETS: dict[str, dict] = {
         "train.warmup_steps": 64,
         "train.epochs": 80,
         "train.val_exprate_samples": 1702,
+        "train.bidirectional": True,
+        "train.beam_width": 5,
         "train.run_name": "xfer2_pre_small",
     },
     "xfer2_ft_scratch": {
@@ -638,6 +672,8 @@ PRESETS: dict[str, dict] = {
         "train.epochs": 100,
         "train.val_exprate_samples": 2000,
         "train.init_from": "",
+        "train.bidirectional": True,
+        "train.beam_width": 5,
         "train.run_name": "xfer2_ft_scratch",
     },
     "xfer2_ft_plain": {
@@ -662,6 +698,8 @@ PRESETS: dict[str, dict] = {
         "train.epochs": 100,
         "train.val_exprate_samples": 2000,
         "train.init_from": "checkpoints/xfer2_pre_plain_s0/last.pt",
+        "train.bidirectional": True,
+        "train.beam_width": 5,
         "train.run_name": "xfer2_ft_plain",
     },
     "xfer2_ft_small": {
@@ -686,6 +724,8 @@ PRESETS: dict[str, dict] = {
         "train.epochs": 100,
         "train.val_exprate_samples": 2000,
         "train.init_from": "checkpoints/xfer2_pre_small_s0/last.pt",
+        "train.bidirectional": True,
+        "train.beam_width": 5,
         "train.run_name": "xfer2_ft_small",
     },
 }
