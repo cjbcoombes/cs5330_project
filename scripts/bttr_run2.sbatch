@@ -26,7 +26,7 @@
 
 #SBATCH --job-name=bttr_run2
 #SBATCH --partition=gpu
-#SBATCH --gres=gpu:h200:1
+#SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=12
 #SBATCH --mem=16G
 #SBATCH --time=04:00:00
