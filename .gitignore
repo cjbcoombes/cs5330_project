@@ -6,8 +6,7 @@ __pycache__/
 *.egg-info/
 
 # Data and artifacts (large, regenerable, not for git)
-data/raw/
-data/processed/
+data/
 checkpoints/
 runs/
 logs/
