@@ -1,0 +1,193 @@
+"""load_for_inference / checkpoint_metadata: tolerant checkpoint loading.
+
+Builds tiny checkpoints on the fly (checkpoints/ is gitignored and may not
+exist in CI) rather than depending on any real checkpoint file.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+
+import pytest
+import torch
+
+from hmer_latex.config import ExperimentConfig
+from hmer_latex.data.vocab import Vocab
+from hmer_latex.eval import build_model, checkpoint_metadata, load_for_inference
+
+
+def _tiny_config() -> ExperimentConfig:
+    config = ExperimentConfig()
+    config.model.encoder = "simple"
+    config.model.d_model = 16
+    config.model.nhead = 1
+    config.model.num_decoder_layers = 1
+    config.model.dim_feedforward = 32
+    config.model.max_seq_len = 16
+    return config
+
+
+def _write_vocab(tmp_path, tokens: list[str]) -> str:
+    vocab = Vocab(tokens)
+    path = tmp_path / "vocab.json"
+    vocab.save(path)
+    return str(path)
+
+
+def _write_checkpoint(tmp_path, name: str, config: ExperimentConfig, vocab: Vocab, **extra) -> str:
+    model = build_model(config, len(vocab))
+    path = tmp_path / name
+    blob = {
+        "model": model.state_dict(),
+        "epoch": 7,
+        "best_exprate": 0.42,
+        "best_val_loss": 1.23,
+        "config": asdict(config),
+        "vocab_path": config.data.vocab_path,
+    }
+    blob.update(extra)
+    torch.save(blob, path)
+    return str(path)
+
+
+def test_strict_true_raises_on_unknown_config_key(tmp_path):
+    """Regression guard: the old crash-on-stale-key behavior is the default."""
+    config = _tiny_config()
+    vocab_path = _write_vocab(tmp_path, ["a", "b", "+"])
+    config.data.vocab_path = vocab_path
+    vocab = Vocab.load(vocab_path)
+
+    ckpt_path = _write_checkpoint(tmp_path, "ckpt.pt", config, vocab)
+    blob = torch.load(ckpt_path, weights_only=False)
+    blob["config"]["data"]["image_size"] = 32  # a field that no longer exists
+    torch.save(blob, ckpt_path)
+
+    with pytest.raises(KeyError):
+        load_for_inference(ckpt_path, torch.device("cpu"))
+
+
+def test_strict_false_tolerates_unknown_config_key(tmp_path):
+    config = _tiny_config()
+    vocab_path = _write_vocab(tmp_path, ["a", "b", "+"])
+    config.data.vocab_path = vocab_path
+    vocab = Vocab.load(vocab_path)
+
+    ckpt_path = _write_checkpoint(tmp_path, "ckpt.pt", config, vocab)
+    blob = torch.load(ckpt_path, weights_only=False)
+    blob["config"]["data"]["image_size"] = 32
+    blob["config"]["data"]["mode"] = "fancy"
+    torch.save(blob, ckpt_path)
+
+    model, loaded_vocab, loaded_config, info = load_for_inference(
+        ckpt_path, torch.device("cpu"), strict=False
+    )
+
+    assert model is not None
+    assert len(loaded_vocab) == len(vocab)
+    assert "data.image_size" in info.unknown_config_keys
+    assert "data.mode" in info.unknown_config_keys
+    assert not info.vocab_mismatch
+
+
+def test_strict_false_flags_vocab_mismatch_and_still_loads(tmp_path):
+    """A checkpoint saved before `<sos_r2l>` grew the vocab should still load,
+    at its own (smaller) vocab size, with a loud warning attached."""
+    config = _tiny_config()
+    vocab_path = _write_vocab(tmp_path, ["a", "b", "+"])
+    config.data.vocab_path = vocab_path
+
+    small_vocab = Vocab(["a", "b"])  # fewer tokens than the current vocab.json
+    ckpt_path = _write_checkpoint(tmp_path, "ckpt.pt", config, small_vocab)
+
+    model, vocab, _, info = load_for_inference(ckpt_path, torch.device("cpu"), strict=False)
+
+    assert info.vocab_mismatch is True
+    assert info.vocab_mismatch_message is not None
+    assert str(len(small_vocab)) in info.vocab_mismatch_message
+    # The model was built at the checkpoint's own (smaller) vocab size, not
+    # len(vocab) -- that's what let load_state_dict succeed.
+    assert model.decoder.embed.weight.shape[0] == len(small_vocab)
+
+
+def test_checkpoint_metadata_on_loadable_checkpoint(tmp_path):
+    config = _tiny_config()
+    vocab_path = _write_vocab(tmp_path, ["a", "b", "+"])
+    config.data.vocab_path = vocab_path
+    vocab = Vocab.load(vocab_path)
+
+    ckpt_path = _write_checkpoint(tmp_path, "ckpt.pt", config, vocab)
+
+    meta = checkpoint_metadata(ckpt_path)
+
+    assert meta["epoch"] == 7
+    assert meta["best_exprate"] == 0.42
+    assert meta["best_val_loss"] == 1.23
+    assert meta["best_loss"] is None  # this checkpoint generation doesn't have it
+    assert meta["config"] is not None
+    assert meta["vocab_path"] == vocab_path
+    assert meta["loadable"] is True
+    assert meta["load_error"] is None
+
+
+def test_checkpoint_metadata_defensive_about_best_metric_key(tmp_path):
+    """Older checkpoint generations only wrote `best_loss`, not `best_exprate`
+    or `best_val_loss` -- metadata should report what's there via .get()."""
+    config = _tiny_config()
+    vocab_path = _write_vocab(tmp_path, ["a", "b", "+"])
+    config.data.vocab_path = vocab_path
+    vocab = Vocab.load(vocab_path)
+
+    ckpt_path = _write_checkpoint(
+        tmp_path,
+        "ckpt.pt",
+        config,
+        vocab,
+        best_exprate=None,
+        best_val_loss=None,
+        best_loss=0.9,
+    )
+
+    meta = checkpoint_metadata(ckpt_path)
+
+    assert meta["best_exprate"] is None
+    assert meta["best_val_loss"] is None
+    assert meta["best_loss"] == 0.9
+    assert meta["loadable"] is True
+
+
+def test_checkpoint_metadata_unloadable_checkpoint_does_not_raise(tmp_path):
+    """A checkpoint whose state_dict doesn't match its own saved config at all
+    (not just a vocab-size mismatch) should be reported as unloadable, not
+    raise out of checkpoint_metadata."""
+    config = _tiny_config()
+    vocab_path = _write_vocab(tmp_path, ["a", "b", "+"])
+    config.data.vocab_path = vocab_path
+    vocab = Vocab.load(vocab_path)
+
+    ckpt_path = _write_checkpoint(tmp_path, "ckpt.pt", config, vocab)
+
+    # Corrupt it: claim a totally different d_model than the weights were
+    # actually built with, so even strict=False's vocab-mismatch rescue can't
+    # save it -- load_state_dict still fails on every other weight's shape.
+    blob = torch.load(ckpt_path, weights_only=False)
+    blob["config"]["model"]["d_model"] = 256
+    torch.save(blob, ckpt_path)
+
+    meta = checkpoint_metadata(ckpt_path)
+
+    assert meta["epoch"] == 7  # still reported -- torch.load succeeded
+    assert meta["config"] is not None
+    assert meta["loadable"] is False
+    assert meta["load_error"] is not None
+
+
+def test_checkpoint_metadata_on_completely_unreadable_file(tmp_path):
+    """torch.load itself failing should also be reported, not raised."""
+    path = tmp_path / "not_a_checkpoint.pt"
+    path.write_bytes(b"not a torch checkpoint")
+
+    meta = checkpoint_metadata(path)
+
+    assert meta["loadable"] is False
+    assert meta["load_error"] is not None
+    assert meta["epoch"] is None

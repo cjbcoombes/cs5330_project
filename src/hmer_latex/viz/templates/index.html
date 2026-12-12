@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>HMER Inference Viz</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='vendor/katex/katex.min.css') }}">
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 2rem; max-width: 900px; }
+    h1 { font-size: 1.3rem; }
+    .row { display: flex; gap: 1.5rem; flex-wrap: wrap; margin-bottom: 1rem; }
+    label { display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.25rem; }
+    select { min-width: 320px; padding: 0.3rem; }
+    option[disabled] { color: #999; }
+    button { padding: 0.4rem 1rem; cursor: pointer; }
+    button:disabled { cursor: not-allowed; opacity: 0.6; }
+    #sample-image { max-width: 100%; border: 1px solid #ccc; margin-top: 0.5rem; }
+    .latex-box {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: #f5f5f5;
+      padding: 0.6rem;
+      border-radius: 4px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .diff-box { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1rem; line-height: 1.8; }
+    .tok { padding: 0 0.15rem; border-radius: 3px; border-bottom: 3px solid transparent; }
+    .tok-equal { }
+    .tok-sub { background: #fff3cd; text-decoration: line-through; }
+    .tok-sub-new { background: #fff3cd; }
+    .tok-ins { background: #d4f7d4; }
+    .tok-del { background: #fbd4d4; text-decoration: line-through; }
+    .tok[data-pred-idx] { cursor: pointer; }
+    .tok-active { outline: 2px solid #2b6cb0; outline-offset: 1px; }
+    #match-indicator { font-weight: 700; margin-left: 0.5rem; }
+    .match-true { color: #1a7a1a; }
+    .match-false { color: #a11616; }
+    #error-box { color: #a11616; margin-top: 0.5rem; }
+    section { margin-top: 1.25rem; }
+    section > label, section > h2 { display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.25rem; }
+    .attn-hint { font-size: 0.8rem; color: #666; font-weight: 400; margin-left: 0.4rem; }
+
+    #overlay-container {
+      position: relative;
+      display: inline-block;
+      max-width: 100%;
+    }
+    #preprocessed-image {
+      display: block;
+      width: 100%;
+      max-width: 500px;
+      border: 1px solid #ccc;
+    }
+    #overlay-canvas {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+
+    .self-attn-strip { display: flex; flex-wrap: wrap; gap: 0.3rem; align-items: flex-end; }
+    .self-attn-cell {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.9rem;
+      padding: 0.2rem 0.35rem;
+      border-radius: 3px;
+      border: 1px solid #ddd;
+      background: #fff;
+      text-align: center;
+      min-width: 1.5rem;
+    }
+    .self-attn-cell.self-attn-query {
+      border: 2px solid #2b6cb0;
+      font-weight: 700;
+    }
+    .self-attn-weight {
+      display: block;
+      font-size: 0.65rem;
+      color: #555;
+    }
+    #no-active-token-hint { color: #888; font-style: italic; }
+
+    .all-heads-grid { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 0.5rem; }
+    .all-heads-cell { width: 140px; }
+    .all-heads-cell-label {
+      font-size: 0.7rem;
+      color: #555;
+      text-align: center;
+      margin-bottom: 0.15rem;
+    }
+    .all-heads-mini-container { position: relative; width: 140px; display: inline-block; }
+    .all-heads-mini-image { display: block; width: 100%; border: 1px solid #ccc; }
+    .all-heads-mini-canvas {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+
+    .topk-panel { display: flex; flex-direction: column; gap: 0.25rem; max-width: 460px; }
+    .topk-row {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.85rem;
+    }
+    .topk-row-chosen { font-weight: 700; }
+    .topk-token { min-width: 5rem; }
+    .topk-chosen-badge {
+      font-size: 0.6rem;
+      font-weight: 400;
+      color: #1a7a1a;
+      margin-left: 0.3rem;
+      border: 1px solid #1a7a1a;
+      border-radius: 3px;
+      padding: 0 0.2rem;
+    }
+    .topk-bar-container {
+      flex: 1;
+      background: #eee;
+      border-radius: 3px;
+      height: 0.6rem;
+      overflow: hidden;
+    }
+    .topk-bar { display: block; height: 100%; background: #2b6cb0; }
+    .topk-prob { min-width: 3.4rem; text-align: right; color: #555; }
+
+    .attn-controls-row { align-items: flex-end; }
+    .attn-controls-row select { min-width: 140px; }
+    .checkbox-label { font-weight: 400 !important; display: flex !important; align-items: center; gap: 0.3rem; white-space: nowrap; }
+
+    .mode-toggle { display: flex; gap: 0.75rem; }
+    .mode-toggle label { font-weight: 400; display: flex; align-items: center; gap: 0.3rem; margin-bottom: 0; }
+    #draw-canvas {
+      border: 2px solid #888;
+      border-radius: 4px;
+      background: #fff;
+      cursor: crosshair;
+      touch-action: none;
+      display: block;
+    }
+    .draw-controls { display: flex; gap: 0.5rem; margin-top: 0.4rem; }
+    #no-ref-hint { color: #888; font-style: italic; }
+
+    .typeset-box {
+      padding: 0.75rem 1rem;
+      border-radius: 4px;
+      background: #fff;
+      border: 1px solid #ddd;
+      font-size: 1.3rem;
+      min-height: 1.6rem;
+      margin-bottom: 0.4rem;
+      overflow-x: auto;
+    }
+    .typeset-box.typeset-error {
+      background: #fbf3e3;
+      border-color: #e0c88a;
+    }
+    .typeset-error-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      font-family: system-ui, sans-serif;
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: #8a6d1f;
+      margin-bottom: 0.3rem;
+    }
+    .typeset-error-detail {
+      display: block;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.75rem;
+      color: #96641a;
+      margin-top: 0.3rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .latex-box.latex-box-raw {
+      font-size: 0.85rem;
+      color: #555;
+      background: #f9f9f9;
+    }
+    .latex-box-placeholder {
+      font-family: system-ui, sans-serif;
+      color: #888;
+      font-style: italic;
+    }
+  </style>
+</head>
+<body>
+  <h1>HMER Inference Viz (M2 skeleton)</h1>
+
+  <div class="row">
+    <div>
+      <label for="checkpoint-select">Checkpoint</label>
+      <select id="checkpoint-select"></select>
+    </div>
+    <div>
+      <label>Input source</label>
+      <div class="mode-toggle">
+        <label><input type="radio" name="input-mode" id="mode-sample" value="sample" checked> Sample</label>
+        <label><input type="radio" name="input-mode" id="mode-draw" value="draw"> Draw</label>
+      </div>
+    </div>
+    <div id="sample-picker-container">
+      <label for="sample-select">Sample</label>
+      <select id="sample-select"></select>
+    </div>
+  </div>
+
+  <div id="sample-image-container">
+    <img id="sample-image" alt="selected sample" hidden>
+  </div>
+
+  <div id="draw-container" hidden>
+    <label for="draw-canvas">Draw a math expression</label>
+    <canvas id="draw-canvas" width="400" height="150"></canvas>
+    <div class="draw-controls">
+      <button id="undo-stroke-button" type="button">Undo</button>
+      <button id="clear-canvas-button" type="button">Clear</button>
+    </div>
+  </div>
+
+  <div class="row">
+    <button id="run-button" disabled>Run</button>
+    <span id="match-indicator"></span>
+  </div>
+
+  <div id="error-box"></div>
+
+  <section>
+    <label>Predicted LaTeX</label>
+    <div id="pred-typeset" class="typeset-box"></div>
+    <div id="pred-latex" class="latex-box latex-box-raw"></div>
+  </section>
+
+  <section>
+    <label>Ground truth LaTeX</label>
+    <div id="ref-typeset" class="typeset-box"></div>
+    <div id="ref-latex" class="latex-box latex-box-raw"></div>
+  </section>
+
+  <section>
+    <label>Token diff (pred vs. reference)<span class="attn-hint">hover or click a token to inspect its attention</span></label>
+    <div id="diff-box" class="diff-box"></div>
+  </section>
+
+  <section>
+    <h2>Attention drill-down<span class="attn-hint">applies to both cross-attention and self-attention below</span></h2>
+    <div class="row attn-controls-row">
+      <div>
+        <label for="layer-select">Layer</label>
+        <select id="layer-select"></select>
+      </div>
+      <div>
+        <label for="head-select">Head</label>
+        <select id="head-select"></select>
+      </div>
+      <div>
+        <label>&nbsp;</label>
+        <label class="checkbox-label" for="show-all-heads-checkbox">
+          <input type="checkbox" id="show-all-heads-checkbox">
+          Show all heads (cross-attention only, last layer)
+        </label>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Cross-attention<span id="cross-attn-label" class="attn-hint"></span></h2>
+    <div id="overlay-container">
+      <img id="preprocessed-image" alt="preprocessed model input" hidden>
+      <canvas id="overlay-canvas" hidden></canvas>
+    </div>
+    <div id="all-heads-grid" class="all-heads-grid"></div>
+    <div id="no-active-token-hint">Run inference, then hover/click a predicted token above to see what the model attended to.</div>
+  </section>
+
+  <section>
+    <h2>Self-attention<span id="self-attn-label" class="attn-hint"></span></h2>
+    <div id="self-attn-strip" class="self-attn-strip"></div>
+  </section>
+
+  <section>
+    <h2>Top-k confidence<span id="topk-label" class="attn-hint"></span></h2>
+    <div id="topk-panel" class="topk-panel"></div>
+  </section>
+
+  <script src="{{ url_for('static', filename='vendor/katex/katex.min.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>

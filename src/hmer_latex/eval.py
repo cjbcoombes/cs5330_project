@@ -6,7 +6,7 @@ into a notebook:
     from hmer_latex.data.loaders import test_loader
     from hmer_latex.eval import load_for_inference, evaluate, format_metrics
 
-    model, vocab, config = load_for_inference("checkpoints/run/best.pt", device)
+    model, vocab, config, info = load_for_inference("checkpoints/run/best.pt", device)
     metrics, samples = evaluate(model, test_loader(config, vocab), vocab, device)
     print(format_metrics(metrics))
 """
@@ -14,6 +14,7 @@ into a notebook:
 from __future__ import annotations
 
 from contextlib import nullcontext
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
@@ -23,6 +24,27 @@ from hmer_latex.config import ExperimentConfig
 from hmer_latex.data.vocab import EOS, PAD, SOS, SOS_R2L, Vocab
 from hmer_latex.metrics import expression_metrics
 from hmer_latex.models.model import HMERModel
+
+# The state_dict key whose first dimension is vocab-sized -- the thing that
+# breaks when `data/vocab.py`'s SPECIAL_TOKENS grows (e.g. the `<sos_r2l>`
+# addition) and an older checkpoint's embedding no longer matches
+# `len(vocab)`. build_model's constructor arg is the only other place this
+# number has to agree.
+_VOCAB_SIZED_KEY = "decoder.embed.weight"
+
+
+@dataclass
+class LoadInfo:
+    """What, if anything, went sideways while loading a checkpoint.
+
+    Returned alongside the model/vocab/config from `load_for_inference` so
+    callers (and `checkpoint_metadata`) can surface a human-readable warning
+    instead of either an opaque crash or silent wrongness.
+    """
+
+    unknown_config_keys: list[str] = field(default_factory=list)
+    vocab_mismatch: bool = False
+    vocab_mismatch_message: str | None = None
 
 
 def amp_dtype(device: torch.device) -> torch.dtype | None:
@@ -68,27 +90,66 @@ def build_model(config: ExperimentConfig, vocab_size: int) -> HMERModel:
 
 
 def load_for_inference(
-    checkpoint_path: str | Path, device: torch.device
-) -> tuple[HMERModel, Vocab, ExperimentConfig]:
+    checkpoint_path: str | Path, device: torch.device, strict: bool = True
+) -> tuple[HMERModel, Vocab, ExperimentConfig, LoadInfo]:
     """Rebuild a model from a checkpoint written by train.save_checkpoint.
 
     The stored config is what makes this possible: d_model/nhead/layers are
     needed to *construct* the model before weights will load, and the stored
     vocab_path because token id 47 means nothing on its own.
+
+    Two things can go wrong with an older checkpoint, both recoverable:
+
+    - Its saved config carries a `section.field` key that no longer exists
+      (a dataclass field renamed/removed since -- e.g. `data.image_size`,
+      `data.mode`). `ExperimentConfig.override` raises `KeyError` for that.
+      With `strict=True` (the default) that KeyError propagates, matching
+      the old behavior. With `strict=False` the offending key is skipped
+      and recorded in `LoadInfo.unknown_config_keys` instead of crashing.
+    - Its `decoder.embed.weight` (and `decoder.proj`) were sized for a
+      smaller vocab than the current `vocab.json` -- e.g. after `<sos_r2l>`
+      was added to `SPECIAL_TOKENS`. Rather than let `load_state_dict` raise
+      an opaque "size mismatch" `RuntimeError`, the model is constructed at
+      the checkpoint's own vocab size (so the weights load cleanly) and
+      `LoadInfo.vocab_mismatch`/`vocab_mismatch_message` flag that token ids
+      in this model may not line up with the current vocab.
     """
     blob = torch.load(checkpoint_path, map_location=device, weights_only=False)
 
     config = ExperimentConfig()
+    info = LoadInfo()
     for section, fields in blob["config"].items():
         for name, value in fields.items():
-            config.override(f"{section}.{name}", value)
+            key = f"{section}.{name}"
+            try:
+                config.override(key, value)
+            except KeyError:
+                if strict:
+                    raise
+                info.unknown_config_keys.append(key)
 
-    vocab = Vocab.load(blob.get("vocab_path", config.data.vocab_path))
-    model = build_model(config, len(vocab)).to(device)
-    model.load_state_dict(blob["model"])
+    vocab_path = blob.get("vocab_path", config.data.vocab_path)
+    vocab = Vocab.load(vocab_path)
+
+    state = blob["model"]
+    vocab_size = len(vocab)
+    ckpt_vocab_size = state[_VOCAB_SIZED_KEY].shape[0] if _VOCAB_SIZED_KEY in state else vocab_size
+    if ckpt_vocab_size != vocab_size:
+        info.vocab_mismatch = True
+        info.vocab_mismatch_message = (
+            f"checkpoint '{checkpoint_path}' was trained with a "
+            f"{ckpt_vocab_size}-token vocab, but '{vocab_path}' currently has "
+            f"{vocab_size} tokens. Loading at the checkpoint's own vocab size "
+            "so the weights load -- token ids from this model may not align "
+            "with the current vocab."
+        )
+        vocab_size = ckpt_vocab_size
+
+    model = build_model(config, vocab_size).to(device)
+    model.load_state_dict(state)
     model.eval()
 
-    return model, vocab, config
+    return model, vocab, config, info
 
 
 def _tokens_up_to_eos(ids: list[int], eos_id: int, special: set[int]) -> list[str]:
@@ -159,6 +220,52 @@ def evaluate(
 
     samples = [(" ".join(r), " ".join(p)) for r, p in list(zip(refs, preds))[:8]]
     return expression_metrics(preds, refs), samples
+
+
+def checkpoint_metadata(path: str | Path) -> dict:
+    """Summarize a checkpoint without necessarily being able to load it.
+
+    Meant for a "which checkpoint is this, and will it even load" view (the
+    planned viz tool's checkpoint picker) -- it never raises, even for a
+    checkpoint that `load_for_inference` can't build a model from: whatever
+    `torch.load` gives up is reported with `loadable=False` and `load_error`
+    set, rather than propagating.
+
+    Best-metric keys vary across checkpoint generations (`best_exprate` is
+    current; older runs may only have `best_val_loss` or `best_loss`), so
+    they're read with `.get()` rather than assumed present.
+    """
+    result: dict = {
+        "epoch": None,
+        "best_exprate": None,
+        "best_val_loss": None,
+        "best_loss": None,
+        "config": None,
+        "vocab_path": None,
+        "loadable": False,
+        "load_error": None,
+    }
+
+    try:
+        blob = torch.load(path, map_location="cpu", weights_only=False)
+    except Exception as e:  # noqa: BLE001 -- deliberately broad, see docstring
+        result["load_error"] = f"{type(e).__name__}: {e}"
+        return result
+
+    result["epoch"] = blob.get("epoch")
+    for key in ("best_exprate", "best_val_loss", "best_loss"):
+        result[key] = blob.get(key)
+    result["config"] = blob.get("config")
+    result["vocab_path"] = blob.get("vocab_path")
+
+    try:
+        load_for_inference(path, torch.device("cpu"), strict=False)
+        result["loadable"] = True
+    except Exception as e:  # noqa: BLE001 -- deliberately broad, see docstring
+        result["loadable"] = False
+        result["load_error"] = f"{type(e).__name__}: {e}"
+
+    return result
 
 
 def format_metrics(metrics: dict) -> str:

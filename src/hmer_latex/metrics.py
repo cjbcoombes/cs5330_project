@@ -23,6 +23,59 @@ from collections.abc import Sequence
 import editdistance
 
 
+def align_tokens(pred: list[str], ref: list[str]) -> list[tuple[str, int | None, int | None]]:
+    """Levenshtein alignment between `pred` and `ref`, with backtrace.
+
+    Unweighted Levenshtein (substitution/insertion/deletion all cost 1), the
+    same cost model `editdistance.eval` uses -- that's what makes the
+    sub/ins/del op count here exactly match `editdistance.eval(pred, ref)`
+    (see tests/test_metrics.py for a direct check of that invariant).
+
+    Returns a list of `(op, pred_idx, ref_idx)` triples, in order:
+
+    - `"equal"`: pred[pred_idx] == ref[ref_idx].
+    - `"sub"`: pred[pred_idx] replaces ref[ref_idx].
+    - `"ins"`: pred[pred_idx] has no counterpart in ref (ref_idx is None).
+    - `"del"`: ref[ref_idx] has no counterpart in pred (pred_idx is None).
+
+    Reading the ops in order and dropping each op's None-valued index
+    reconstructs both `pred` (from the pred_idx-bearing ops) and `ref` (from
+    the ref_idx-bearing ops).
+    """
+    n, m = len(pred), len(ref)
+    # dp[i][j] = edit distance between pred[:i] and ref[:j].
+    dp = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1):
+        dp[i][0] = i
+    for j in range(1, m + 1):
+        dp[0][j] = j
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            if pred[i - 1] == ref[j - 1]:
+                dp[i][j] = dp[i - 1][j - 1]
+            else:
+                dp[i][j] = 1 + min(dp[i - 1][j], dp[i][j - 1], dp[i - 1][j - 1])
+
+    # Backtrace from (n, m) to (0, 0), then reverse.
+    ops: list[tuple[str, int | None, int | None]] = []
+    i, j = n, m
+    while i > 0 or j > 0:
+        if i > 0 and j > 0 and pred[i - 1] == ref[j - 1] and dp[i][j] == dp[i - 1][j - 1]:
+            ops.append(("equal", i - 1, j - 1))
+            i, j = i - 1, j - 1
+        elif i > 0 and j > 0 and dp[i][j] == dp[i - 1][j - 1] + 1:
+            ops.append(("sub", i - 1, j - 1))
+            i, j = i - 1, j - 1
+        elif i > 0 and dp[i][j] == dp[i - 1][j] + 1:
+            ops.append(("ins", i - 1, None))
+            i -= 1
+        else:
+            ops.append(("del", None, j - 1))
+            j -= 1
+    ops.reverse()
+    return ops
+
+
 def expression_metrics(
     preds: Sequence[Sequence[str]], refs: Sequence[Sequence[str]]
 ) -> dict[str, float]:
