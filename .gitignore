@@ -10,6 +10,7 @@ data/raw/
 data/processed/
 checkpoints/
 runs/
+runs_cluster/
 
 # Notebooks: keep .ipynb but strip large outputs if needed later
 .ipynb_checkpoints/
@@ -18,3 +19,5 @@ runs/
 .DS_Store
 .vscode/
 .idea/
+
+
