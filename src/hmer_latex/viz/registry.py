@@ -85,11 +85,16 @@ class ModelRegistry:
     def get_model(self, checkpoint_id: str):
         """Lazily load (and cache) the model/vocab for `checkpoint_id`.
 
-        Returns (model, vocab, device). Raises `KeyError` for an unknown id
-        and `RuntimeError` (wrapping the original load error) for a
-        checkpoint that exists but won't load -- callers (the Flask layer)
-        turn both into clean 4xx responses rather than letting them become
-        500 tracebacks.
+        Returns (model, vocab, device, info), where `info` is the
+        `eval.LoadInfo` returned by `load_for_inference` -- surfaces things
+        like vocab staleness (`vocab_mismatch`/`vocab_mismatch_message`) and
+        whether the checkpoint-era vocab was reconstructed
+        (`reconstructed_vocab`) so callers (the Flask layer) can pass that
+        along to the UI instead of silently discarding it. Raises `KeyError`
+        for an unknown id and `RuntimeError` (wrapping the original load
+        error) for a checkpoint that exists but won't load -- callers turn
+        both into clean 4xx responses rather than letting them become 500
+        tracebacks.
         """
         if checkpoint_id not in self._entries:
             raise KeyError(f"unknown checkpoint id: {checkpoint_id!r}")
@@ -99,9 +104,18 @@ class ModelRegistry:
 
         path = self._entries[checkpoint_id]["path"]
         try:
-            model, vocab, _config, _info = load_for_inference(path, self.device, strict=False)
+            model, vocab, _config, info = load_for_inference(path, self.device, strict=False)
         except Exception as e:  # noqa: BLE001 -- turned into a clean error for the caller
             raise RuntimeError(f"checkpoint '{checkpoint_id}' failed to load: {e}") from e
 
-        self._model_cache[checkpoint_id] = (model, vocab, self.device)
+        self._model_cache[checkpoint_id] = (model, vocab, self.device, info)
         return self._model_cache[checkpoint_id]
+
+    def metadata(self, checkpoint_id: str) -> dict:
+        """The scanned `checkpoint_metadata(...)` dict for `checkpoint_id`
+        (same object `list_checkpoints()` exposes), e.g. for pulling the
+        `encoder` name without a second model load. Raises `KeyError` for
+        an unknown id, same as `get_model`."""
+        if checkpoint_id not in self._entries:
+            raise KeyError(f"unknown checkpoint id: {checkpoint_id!r}")
+        return self._entries[checkpoint_id]["metadata"]

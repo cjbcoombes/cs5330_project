@@ -397,6 +397,86 @@ def test_infer_with_malformed_point_returns_4xx_not_500(tmp_path):
     assert "error" in res.get_json()
 
 
+def test_infer_includes_vocab_and_encoder_fields(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    res = client.post(
+        "/api/infer",
+        json={"checkpoint_id": "good_run", "sample_id": "img_0.png"},
+    )
+    body = res.get_json()
+
+    assert res.status_code == 200
+    # good_run was built with a fully-matching vocab, so no mismatch is
+    # expected -- but the fields must always be present (not just "when
+    # relevant"), so the frontend can rely on them unconditionally.
+    assert "vocab_mismatch" in body
+    assert "vocab_mismatch_message" in body
+    assert "reconstructed_vocab" in body
+    assert "vocab_size" in body
+    assert "encoder" in body
+    assert isinstance(body["vocab_mismatch"], bool)
+    assert isinstance(body["reconstructed_vocab"], bool)
+
+
+def test_list_checkpoints_carries_encoder_and_vocab_fields_through(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    res = client.get("/api/checkpoints")
+    body = res.get_json()
+
+    assert res.status_code == 200
+    by_id = {entry["id"]: entry for entry in body}
+    good_meta = by_id["good_run"]["metadata"]
+    # Whatever checkpoint_metadata currently reports for these keys (they
+    # may be absent if running against a pre-contract eval.py, or present
+    # with the contract's new keys) must round-trip through list_checkpoints
+    # without choking _json_safe -- i.e. the keys are either missing or
+    # JSON-safe scalars/None, never something jsonify can't serialize.
+    for key in ("encoder", "vocab_mismatch", "vocab_mismatch_message", "vocab_size"):
+        assert key not in good_meta or good_meta[key] is None or isinstance(good_meta[key], (bool, int, str))
+
+
+def test_list_checkpoints_tolerates_metadata_missing_new_keys(tmp_path, monkeypatch):
+    """Simulates a pre-contract eval.py whose checkpoint_metadata doesn't
+    know about encoder/vocab_mismatch/vocab_size yet -- /api/checkpoints
+    must still return 200 with the old keys intact, not KeyError."""
+    import hmer_latex.viz.registry as registry_module
+
+    original_checkpoint_metadata = registry_module.checkpoint_metadata
+
+    def _stripped_checkpoint_metadata(path):
+        result = original_checkpoint_metadata(path)
+        for key in ("encoder", "vocab_mismatch", "vocab_mismatch_message", "vocab_size"):
+            result.pop(key, None)
+        return result
+
+    monkeypatch.setattr(registry_module, "checkpoint_metadata", _stripped_checkpoint_metadata)
+
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    res = client.get("/api/checkpoints")
+    body = res.get_json()
+
+    assert res.status_code == 200
+    by_id = {entry["id"]: entry for entry in body}
+    assert by_id["good_run"]["metadata"]["loadable"] is True
+    assert "encoder" not in by_id["good_run"]["metadata"]
+
+    # /api/infer must also degrade gracefully (registry.metadata(...).get(...))
+    # when the encoder key is missing from scanned metadata.
+    res = client.post(
+        "/api/infer",
+        json={"checkpoint_id": "good_run", "sample_id": "img_0.png"},
+    )
+    infer_body = res.get_json()
+    assert res.status_code == 200
+    assert infer_body["encoder"] is None
+
+
 def test_infer_with_unknown_sample_id_returns_4xx(tmp_path):
     app = _build_app(tmp_path, _vocab_path(tmp_path))
     client = app.test_client()

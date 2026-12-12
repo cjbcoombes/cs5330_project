@@ -33,6 +33,7 @@ const showAllHeadsCheckbox = document.getElementById("show-all-heads-checkbox");
 const allHeadsGrid = document.getElementById("all-heads-grid");
 const topkLabel = document.getElementById("topk-label");
 const topkPanel = document.getElementById("topk-panel");
+const vocabWarningBox = document.getElementById("vocab-warning-box");
 
 // Full last /api/infer response (includes cross_attn/self_attn/grid/stride/
 // image_size/preprocessed_image), plus which predicted token is "active" --
@@ -56,6 +57,31 @@ function clearError() {
 
 function showError(message) {
   errorBox.textContent = message;
+}
+
+// Shows/hides the vocab-staleness banner near the prediction output, based
+// on the /api/infer response's vocab_mismatch/reconstructed_vocab/
+// vocab_mismatch_message fields. Hidden whenever vocab_mismatch is
+// absent/false (including before any run), so a clean checkpoint never
+// shows a stale warning left over from a previous run.
+function updateVocabWarning(body) {
+  if (!body || !body.vocab_mismatch) {
+    vocabWarningBox.hidden = true;
+    vocabWarningBox.textContent = "";
+    vocabWarningBox.classList.remove("vocab-warning-info", "vocab-warning-severe");
+    return;
+  }
+  vocabWarningBox.hidden = false;
+  const message = body.vocab_mismatch_message || "this checkpoint's vocab does not match the current vocab.";
+  if (body.reconstructed_vocab) {
+    vocabWarningBox.classList.add("vocab-warning-info");
+    vocabWarningBox.classList.remove("vocab-warning-severe");
+    vocabWarningBox.textContent = `⚠ running against a reconstructed checkpoint-era vocab (decode is correct): ${message}`;
+  } else {
+    vocabWarningBox.classList.add("vocab-warning-severe");
+    vocabWarningBox.classList.remove("vocab-warning-info");
+    vocabWarningBox.textContent = `⚠ vocab mismatch -- token ids may not align, treat this output as suspect: ${message}`;
+  }
 }
 
 function isDrawMode() {
@@ -231,15 +257,26 @@ async function loadCheckpoints() {
     option.value = ckpt.id;
 
     const parts = [ckpt.id];
-    if (meta.epoch !== null && meta.epoch !== undefined) parts.push(`epoch ${meta.epoch}`);
+    if (meta.encoder !== null && meta.encoder !== undefined) parts.push(meta.encoder);
+    if (meta.epoch !== null && meta.epoch !== undefined) parts.push(`ep ${meta.epoch}`);
     if (meta.best_exprate !== null && meta.best_exprate !== undefined) {
       parts.push(`exprate ${(meta.best_exprate * 100).toFixed(1)}%`);
     }
+    if (meta.vocab_mismatch && meta.vocab_size !== null && meta.vocab_size !== undefined) {
+      parts.push(`⚠ vocab ${meta.vocab_size}`);
+    }
     option.textContent = parts.join(" | ");
+
+    // title attribute: combine the vocab-mismatch message (if any) with the
+    // load_error message (if any) -- both can apply at once (a checkpoint
+    // can be both stale-vocab AND unloadable), so neither silently drops.
+    const titleParts = [];
+    if (meta.vocab_mismatch && meta.vocab_mismatch_message) titleParts.push(meta.vocab_mismatch_message);
+    if (!meta.loadable) titleParts.push(meta.load_error || "not loadable");
+    if (titleParts.length > 0) option.title = titleParts.join(" | ");
 
     if (!meta.loadable) {
       option.disabled = true;
-      option.title = meta.load_error || "not loadable";
       option.textContent += " (not loadable)";
     }
     checkpointSelect.appendChild(option);
@@ -478,16 +515,18 @@ function renderCrossAttnOverlay() {
   const [imgH, imgW] = imageSize;
   const fullTensorForToken = crossAttnFull[activeTokenIndex]; // [layers][heads][H'][W']
 
+  const gridLabel = `grid ${gridH}x${gridW}, stride ${stride}`;
+
   if (showAllHeadsCheckbox.checked) {
     overlayCanvas.hidden = true;
     renderAllHeadsGrid(fullTensorForToken, gridH, gridW, stride, imgW, imgH, numLayers, numHeads);
-    crossAttnLabel.textContent = `-- token ${activeTokenIndex}: "${tokens[activeTokenIndex]}" (all heads, last layer)`;
+    crossAttnLabel.textContent = `-- token ${activeTokenIndex}: "${tokens[activeTokenIndex]}" (all heads, last layer) -- ${gridLabel}`;
   } else {
     allHeadsGrid.innerHTML = "";
     overlayCanvas.hidden = false;
     const reducedGrid = reduceAttention(fullTensorForToken, layerSelect.value, headSelect.value);
     drawAttentionOverlay(overlayCanvas, overlayCanvasCtx, reducedGrid, gridH, gridW, stride, imgW, imgH);
-    crossAttnLabel.textContent = `-- token ${activeTokenIndex}: "${tokens[activeTokenIndex]}" (layer ${layerSelect.value}, head ${headSelect.value})`;
+    crossAttnLabel.textContent = `-- token ${activeTokenIndex}: "${tokens[activeTokenIndex]}" (layer ${layerSelect.value}, head ${headSelect.value}) -- ${gridLabel}`;
   }
 }
 
@@ -636,6 +675,7 @@ async function runInference() {
   diffBox.innerHTML = "";
   lastResult = null;
   activeTokenIndex = -1;
+  updateVocabWarning(null);
   preprocessedImage.hidden = true;
   overlayCanvas.hidden = true;
   allHeadsGrid.innerHTML = "";
@@ -660,6 +700,7 @@ async function runInference() {
     }
 
     lastResult = body;
+    updateVocabWarning(body);
     populateReductionControls(body.layers, body.heads);
 
     predLatexBox.textContent = body.latex;

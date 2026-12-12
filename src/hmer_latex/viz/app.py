@@ -160,7 +160,7 @@ def create_app(
             reference_tokens = None
 
         try:
-            model, vocab, _device = registry.get_model(checkpoint_id)
+            model, vocab, _device, load_info = registry.get_model(checkpoint_id)
         except KeyError as e:
             raise ApiError(str(e), 404) from e
         except RuntimeError as e:
@@ -240,6 +240,12 @@ def create_app(
             for candidates in result.topk[: len(pred_tokens)]
         ]
 
+        # The checkpoint's encoder name (e.g. "densenet" vs "row_lstm") comes
+        # from the scanned metadata rather than a second model load --
+        # `.get()` so this degrades gracefully if the metadata predates the
+        # "encoder" key (e.g. a pre-contract eval.py).
+        encoder = registry.metadata(checkpoint_id).get("encoder")
+
         return jsonify(
             {
                 "latex": " ".join(pred_tokens),
@@ -259,6 +265,11 @@ def create_app(
                 "cross_attn_full": cross_attn_full_json,
                 "self_attn_full": self_attn_full_json,
                 "topk": topk_json,
+                "encoder": encoder,
+                "vocab_mismatch": load_info.vocab_mismatch,
+                "vocab_mismatch_message": load_info.vocab_mismatch_message,
+                "reconstructed_vocab": load_info.reconstructed_vocab,
+                "vocab_size": load_info.vocab_size,
             }
         )
 
