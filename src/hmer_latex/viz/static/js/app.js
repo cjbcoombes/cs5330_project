@@ -723,10 +723,11 @@ function applyConfidenceTint(span, predIdx, topk) {
 // L2R-vs-R2L diff can reuse this exact rendering path instead of a second
 // implementation. `hoverable` defaults to true for the main pred-vs-
 // reference diff (click/hover drives the attention panels via
-// activeTokenIndex, which indexes into the *main* result's tokens); the
-// fusion diff passes `hoverable: false` since its pred/ref indices are
-// into the L2R/R2L token lists, not `lastResult.tokens`, and wiring them
-// into setActiveToken would silently desync the attention panels.
+// activeTokenIndex, which indexes into the *active direction's* tokens --
+// see renderMainDiffPanel/activeView); the fusion diff passes
+// `hoverable: false` since its pred/ref indices are into the L2R/R2L token
+// lists, not whichever direction is active, and wiring them into
+// setActiveToken would silently desync the attention panels.
 function renderDiffTokens(container, diff, predTokens, refTokens, topk, { hoverable = true } = {}) {
   container.innerHTML = "";
   if (diff === null) {
@@ -785,6 +786,28 @@ function renderDiffTokens(container, diff, predTokens, refTokens, topk, { hovera
     container.appendChild(document.createTextNode(" "));
   }
   if (hoverable) updateActiveTokenHighlight();
+}
+
+// Renders the main pred-vs-reference Token Diff panel from `currentView()`
+// -- same direction-scoped source cross-attention/self-attention/top-k
+// already read from -- so toggling Direction shows that direction's own
+// tokens/diff/topk instead of always the winning direction's.
+//
+// `refTokens` comes from `view.reference_tokens`, NOT `lastResult
+// .reference_tokens` directly -- R2L's tokens are in native (reverse
+// reading-order) decode order, so the backend hands back a *reversed*
+// reference_tokens for r2l's `diff` to have been aligned against (see
+// app.py). Falling back to `lastResult.reference_tokens` covers the
+// non-bidirectional case, where `directions` is null and `view` is just
+// `lastResult` itself (already reading-order, nothing to reverse).
+function renderMainDiffPanel() {
+  if (!lastResult) {
+    diffBox.innerHTML = "";
+    return;
+  }
+  const view = currentView();
+  const refTokens = view.reference_tokens ?? lastResult.reference_tokens;
+  renderDiffTokens(diffBox, view.diff, view.tokens, refTokens, view.topk);
 }
 
 function updateActiveTokenHighlight() {
@@ -879,18 +902,19 @@ function renderAllHeadsGrid(fullTensorForToken, gridH, gridW, stride, imgW, imgH
   }
 }
 
-// The per-direction view the three attention/topk panels below render
-// from -- `lastResult.directions[activeDirection]` when a direction is
-// toggled and that key actually exists on this result, else `lastResult`
-// itself (the winning direction's own top-level fields, and the only
-// option for a non-bidirectional result, where `directions` is null).
-// Each of `renderCrossAttnOverlay`/`renderSelfAttnStrip`/
-// `renderTopkPanel` destructures its per-token fields (`tokens`,
-// `topk`, `cross_attn_full`, `self_attn_full`) from this instead of
-// `lastResult` directly -- those are the only three places in this file
-// that need to be direction-aware; grid/stride/image_size/layers/heads/
-// beam_width/bidirectional are shared across directions and still come
-// straight from `lastResult`.
+// The per-direction view the Token Diff panel and the three attention/
+// topk panels below render from -- `lastResult.directions[activeDirection]`
+// when a direction is toggled and that key actually exists on this
+// result, else `lastResult` itself (the winning direction's own top-level
+// fields, and the only option for a non-bidirectional result, where
+// `directions` is null). Each of `renderMainDiffPanel`/
+// `renderCrossAttnOverlay`/`renderSelfAttnStrip`/`renderTopkPanel`
+// destructures its per-token fields (`tokens`, `diff`, `topk`,
+// `cross_attn_full`, `self_attn_full`) from this instead of `lastResult`
+// directly -- those are the only four places in this file that need to
+// be direction-aware; grid/stride/image_size/layers/heads/beam_width/
+// bidirectional/reference_tokens are shared across directions and still
+// come straight from `lastResult`.
 function currentView() {
   if (!lastResult) return lastResult;
   return (lastResult.directions && lastResult.directions[activeDirection]) ?? lastResult;
@@ -1380,7 +1404,7 @@ async function runInference() {
 
     predLatexBox.textContent = body.latex;
     renderTypeset(predTypesetBox, body.latex);
-    renderDiffTokens(diffBox, body.diff, body.tokens, body.reference_tokens, body.topk);
+    renderMainDiffPanel();
     renderNbestPanel();
     renderFusionPanel();
 
@@ -1497,6 +1521,15 @@ showAllHeadsCheckbox.addEventListener("change", renderCrossAttnOverlay);
 // selects above have.
 directionSelect.addEventListener("change", () => {
   activeDirection = directionSelect.value;
+  // A direction switch can leave activeTokenIndex pointing past the end
+  // of the newly active sequence (L2R/R2L lengths can differ) -- reset to
+  // the first token rather than relying on each panel's own out-of-range
+  // guard, so the diff/attention/top-k panels all agree on a valid token.
+  if (lastResult) {
+    const view = currentView();
+    activeTokenIndex = view.tokens.length > 0 ? 0 : -1;
+  }
+  renderMainDiffPanel();
   renderCrossAttnOverlay();
   renderSelfAttnStrip();
   renderTopkPanel();

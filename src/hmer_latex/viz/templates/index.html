@@ -5,7 +5,7 @@
   <title>HMER Inference Viz</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='vendor/katex/katex.min.css') }}">
   <style>
-    body { font-family: system-ui, sans-serif; margin: 2rem; max-width: 900px; }
+    body { font-family: system-ui, sans-serif; margin: 2rem; max-width: 1100px; }
     h1 { font-size: 1.3rem; }
     .row { display: flex; gap: 1.5rem; flex-wrap: wrap; margin-bottom: 1rem; }
     label { display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.25rem; }
@@ -55,9 +55,24 @@
       border-color: #e0a0a0;
       color: #a11616;
     }
-    section { margin-top: 1.25rem; }
+    section, details { margin-top: 1.25rem; }
     section > label, section > h2 { display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.25rem; }
     .attn-hint { font-size: 0.8rem; color: #666; font-weight: 400; margin-left: 0.4rem; }
+
+    /* Collapsible panels (Variation controls, N-best, Bidirectional
+       fusion): plain <details>/<summary>, no JS needed to expand/collapse.
+       Default marker is hidden in favor of a text triangle so it matches
+       the rest of the page's styling instead of each browser's own glyph. */
+    details > summary {
+      cursor: pointer;
+      font-size: 0.85rem;
+      font-weight: 600;
+      list-style: none;
+    }
+    details > summary::-webkit-details-marker { display: none; }
+    details > summary::before { content: "\25b8 "; }
+    details[open] > summary::before { content: "\25be "; }
+    details[open] > summary { margin-bottom: 0.5rem; }
 
     #overlay-container {
       position: relative;
@@ -151,6 +166,7 @@
 
     .attn-controls-row { align-items: flex-end; }
     .attn-controls-row select { min-width: 140px; }
+    #direction-toggle-container { margin-top: 1.25rem; }
     .checkbox-label { font-weight: 400 !important; display: flex !important; align-items: center; gap: 0.3rem; white-space: nowrap; }
 
     .mode-toggle { display: flex; gap: 0.75rem; }
@@ -172,7 +188,6 @@
        "winner" and "oracle" stay visually distinct -- the interesting case
        is exactly when they're different rows. */
     #nbest-panel { background: #f5f5f5; border-radius: 4px; padding: 0.75rem 1rem; }
-    #nbest-panel > h2 { margin-top: 0; }
     .nbest-list { display: flex; flex-direction: column; gap: 0.5rem; }
     .nbest-row {
       display: flex;
@@ -222,7 +237,6 @@
        diff rendered through the same renderDiffTokens() the pred-vs-
        reference diff above uses. */
     #fusion-panel { background: #f5f5f5; border-radius: 4px; padding: 0.75rem 1rem; }
-    #fusion-panel > h2 { margin-top: 0; }
     .fusion-rows { display: flex; flex-direction: column; gap: 0.5rem; margin-bottom: 0.75rem; }
     .fusion-row {
       display: flex;
@@ -327,7 +341,6 @@
        (geometry/raster/photometric), kept compact so 16 sliders don't push
        the attention panels far down the page. */
     #variation-panel { background: #f5f5f5; border-radius: 4px; padding: 0.75rem 1rem; }
-    #variation-panel > h2 { margin-top: 0; }
     .variation-presets { margin-bottom: 0.6rem; }
     #variation-regime-label { font-size: 0.8rem; color: #666; font-style: italic; align-self: center; }
     .variation-groups { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 1rem; }
@@ -363,8 +376,8 @@
     <img id="sample-image" alt="selected sample" hidden>
   </div>
 
-  <section id="variation-panel" hidden>
-    <h2>Variation controls<span class="attn-hint">re-renders the CROHME ink through synthetic distortion knobs; "dirty" (non-default) settings feed the preview into Run instead of the plain sample image</span></h2>
+  <details id="variation-panel" hidden open>
+    <summary>Variation controls<span class="attn-hint">re-renders the CROHME ink through synthetic distortion knobs; "dirty" (non-default) settings feed the preview into Run instead of the plain sample image</span></summary>
     <div class="variation-presets row">
       <button type="button" id="variation-preset-none">None</button>
       <button type="button" id="variation-preset-small">Small</button>
@@ -381,7 +394,7 @@
       <button type="button" id="variation-reroll">Reroll</button>
     </div>
     <img id="variation-preview" alt="variation preview" hidden>
-  </section>
+  </details>
 
   <div id="draw-container" hidden>
     <label for="draw-canvas">Draw a math expression</label>
@@ -424,18 +437,13 @@
     <div id="ref-latex" class="latex-box latex-box-raw"></div>
   </section>
 
-  <section>
-    <label>Token diff (pred vs. reference)<span class="attn-hint">hover or click a token to inspect its attention</span></label>
-    <div id="diff-box" class="diff-box"></div>
-  </section>
-
-  <section id="nbest-panel" hidden>
-    <h2>N-best<span class="attn-hint">the full beam, not just the winner -- rank 0 is what was decoded</span></h2>
+  <details id="nbest-panel" hidden open>
+    <summary>N-best<span class="attn-hint">the full beam, not just the winner -- rank 0 is what was decoded</span></summary>
     <div id="nbest-list" class="nbest-list"></div>
-  </section>
+  </details>
 
-  <section id="fusion-panel" hidden>
-    <h2>Bidirectional fusion<span class="attn-hint">L2R and R2L decoded independently, fused by length-normalized log-likelihood</span></h2>
+  <details id="fusion-panel" hidden open>
+    <summary>Bidirectional fusion<span class="attn-hint">L2R and R2L decoded independently, fused by length-normalized log-likelihood</span></summary>
     <div id="fusion-rows" class="fusion-rows"></div>
     <div id="fusion-margin"></div>
     <div class="fusion-strip-section">
@@ -446,6 +454,26 @@
       <label>L2R vs. R2L diff</label>
       <div id="fusion-diff-box" class="diff-box"></div>
     </div>
+  </details>
+
+  <!-- Only shown when the last /api/infer response carried `directions`
+       (bidirectional=True). Governs every section below it down through
+       Self-attention (Token diff, Attention drill-down, Cross-attention,
+       Self-attention, Top-k): switching it swaps which direction's own
+       tokens/diff/attention/topk those panels show, re-rendering instantly
+       from the already-fetched response (no network call). Resets to the
+       winning direction on every new run (see app.js's runInference). -->
+  <div id="direction-toggle-container" hidden>
+    <label for="direction-select">Direction<span class="attn-hint">applies to token diff, attention drill-down, and self-attention below</span></label>
+    <select id="direction-select">
+      <option value="l2r">L2R</option>
+      <option value="r2l">R2L (native decode order -- index 0 is the rightmost token)</option>
+    </select>
+  </div>
+
+  <section>
+    <label>Token diff (pred vs. reference)<span class="attn-hint">hover or click a token to inspect its attention</span></label>
+    <div id="diff-box" class="diff-box"></div>
   </section>
 
   <section>
@@ -465,19 +493,6 @@
           <input type="checkbox" id="show-all-heads-checkbox">
           Show all heads (cross-attention only, last layer)
         </label>
-      </div>
-      <!-- Only shown when the last /api/infer response carried `directions`
-           (bidirectional=True) -- toggles the cross-attention overlay,
-           self-attention strip, and top-k panel below between L2R and R2L,
-           re-rendering instantly from the already-fetched response (no
-           network call), same as the layer/head selects. Resets to the
-           winning direction on every new run (see app.js's runInference). -->
-      <div id="direction-toggle-container" hidden>
-        <label for="direction-select">Direction</label>
-        <select id="direction-select">
-          <option value="l2r">L2R</option>
-          <option value="r2l">R2L (native decode order -- index 0 is the rightmost token)</option>
-        </select>
       </div>
     </div>
   </section>

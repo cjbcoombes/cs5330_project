@@ -560,15 +560,41 @@ def create_app(
         # direction's entry is therefore computed from the exact same
         # InspectionResult tensors as the top-level fields above (just
         # run through the helper a second time), so it can never
-        # numerically disagree with them.
+        # numerically disagree with them. Each entry also gets its own
+        # pred-vs-reference `diff` (same align_tokens() the top-level
+        # `diff` above uses) so the frontend's Token Diff panel can show
+        # either direction's diff, not just the winner's.
+        #
+        # `directions["r2l"]["tokens"]` is in the R2L decoder's own native
+        # decode order -- reverse reading order, per InspectionResult's
+        # docstring -- not the reading order `reference_tokens` is in.
+        # Diffing it against `reference_tokens` unreversed would align two
+        # sequences that are each other's near-mirror image, producing a
+        # huge, meaningless edit distance even for a correct R2L decode.
+        # So each direction gets its own `reference_tokens` to diff
+        # against -- reversed for r2l, unchanged for l2r -- and that
+        # direction-local reference is what the frontend's Token Diff
+        # panel must render `diff`'s ref_idx against, not the top-level
+        # `reference_tokens` (which stays reading-order for display
+        # elsewhere, e.g. the Ground truth LaTeX box).
         directions_json = None
         if result.directions is not None:
-            directions_json = {
-                key: _direction_attention_json(
+            directions_json = {}
+            for key, payload in result.directions.items():
+                entry = _direction_attention_json(
                     payload["tokens"], payload["topk"], payload["self_attn"], payload["cross_attn"]
                 )
-                for key, payload in result.directions.items()
-            }
+                if reference_tokens is not None:
+                    direction_ref_tokens = (
+                        reference_tokens if key == "l2r" else list(reversed(reference_tokens))
+                    )
+                    direction_diff = align_tokens(entry["tokens"], direction_ref_tokens)
+                    entry["diff"] = [[op, pred_idx, ref_idx] for op, pred_idx, ref_idx in direction_diff]
+                    entry["reference_tokens"] = direction_ref_tokens
+                else:
+                    entry["diff"] = None
+                    entry["reference_tokens"] = None
+                directions_json[key] = entry
 
         return jsonify(
             {
