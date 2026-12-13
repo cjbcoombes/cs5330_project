@@ -28,11 +28,12 @@ import torch
 
 from hmer_latex.eval import checkpoint_metadata, load_for_inference
 
-# The real checkpoints/ layout (see checkpoints/*/best.pt locally) always
-# names the file actually worth loading "best.pt" -- "last.pt" is the most
-# recent epoch, not necessarily the best one, and isn't what the viz tool
-# wants to show.
-_CHECKPOINT_FILENAME = "best.pt"
+# The real checkpoints/ layout (see checkpoints/*/{best,last}.pt locally)
+# names the checkpoint actually worth showing by default "best.pt" --
+# "last.pt" is the most recent epoch, not necessarily the best one. Both are
+# registered (as separate ids, see `__init__`) so the viz tool can compare
+# them; "best" is listed first in each run so it stays the natural default.
+_CHECKPOINT_VARIANTS = [("best", "best.pt"), ("last", "last.pt")]
 
 
 def _resolve_vocab_path(stored: str | None, data_root: Path) -> str | None:
@@ -100,27 +101,29 @@ class ModelRegistry:
         self._entries: dict[str, dict] = {}
         if self.checkpoint_root.is_dir():
             for run_dir in sorted(self.checkpoint_root.iterdir()):
-                ckpt_path = run_dir / _CHECKPOINT_FILENAME
-                if not ckpt_path.is_file():
-                    continue
-                checkpoint_id = run_dir.name
-                # Peek at the stored vocab_path with a raw torch.load rather
-                # than calling checkpoint_metadata twice (it already does
-                # one internally, plus a trial load_for_inference -- that's
-                # expensive enough per checkpoint without doubling it here).
-                try:
-                    stored_vocab_path = torch.load(
-                        ckpt_path, map_location="cpu", weights_only=False
-                    ).get("vocab_path")
-                except Exception:  # noqa: BLE001 -- checkpoint_metadata below handles reporting
-                    stored_vocab_path = None
-                resolved_vocab_path = _resolve_vocab_path(stored_vocab_path, self.data_root)
-                self._entries[checkpoint_id] = {
-                    "path": ckpt_path,
-                    "metadata": _json_safe(
-                        checkpoint_metadata(ckpt_path, vocab_path=resolved_vocab_path)
-                    ),
-                }
+                for variant, filename in _CHECKPOINT_VARIANTS:
+                    ckpt_path = run_dir / filename
+                    if not ckpt_path.is_file():
+                        continue
+                    checkpoint_id = f"{run_dir.name}:{variant}"
+                    # Peek at the stored vocab_path with a raw torch.load
+                    # rather than calling checkpoint_metadata twice (it
+                    # already does one internally, plus a trial
+                    # load_for_inference -- that's expensive enough per
+                    # checkpoint without doubling it here).
+                    try:
+                        stored_vocab_path = torch.load(
+                            ckpt_path, map_location="cpu", weights_only=False
+                        ).get("vocab_path")
+                    except Exception:  # noqa: BLE001 -- checkpoint_metadata below handles reporting
+                        stored_vocab_path = None
+                    resolved_vocab_path = _resolve_vocab_path(stored_vocab_path, self.data_root)
+                    self._entries[checkpoint_id] = {
+                        "path": ckpt_path,
+                        "metadata": _json_safe(
+                            checkpoint_metadata(ckpt_path, vocab_path=resolved_vocab_path)
+                        ),
+                    }
 
         # Simple dict cache, no eviction -- fine for a handful of local
         # checkpoints at a time. An LRU-style eviction policy can be added
@@ -144,14 +147,21 @@ class ModelRegistry:
     def get_model(self, checkpoint_id: str):
         """Lazily load (and cache) the model/vocab for `checkpoint_id`.
 
-        Returns (model, vocab, device). Raises `KeyError` for an unknown id
-        and `RuntimeError` (wrapping the original load error, or -- for a
-        vocab-size mismatch -- `LoadInfo.vocab_mismatch_message`) for a
-        checkpoint that exists but won't load or can't be trusted to decode
-        correctly; callers (the Flask layer) turn both into clean 4xx
-        responses rather than letting them become 500 tracebacks. A
-        mismatched checkpoint is never written into `_model_cache`: letting
-        it load is "usable" in neither this call nor any later one.
+        Returns (model, vocab, device, info), where `info` is the
+        `eval.LoadInfo` returned by `load_for_inference` -- surfaces things
+        like vocab staleness (`vocab_mismatch`/`vocab_mismatch_message`) and
+        whether the checkpoint-era vocab was reconstructed
+        (`reconstructed_vocab`) so callers (the Flask layer) can pass that
+        along to the UI instead of silently discarding it. Raises `KeyError`
+        for an unknown id and `RuntimeError` (wrapping the original load
+        error, or -- for a vocab-size mismatch that couldn't be
+        reconstructed -- `LoadInfo.vocab_mismatch_message`) for a checkpoint
+        that exists but won't load or can't be trusted to decode correctly;
+        callers (the Flask layer) turn both into clean 4xx responses rather
+        than letting them become 500 tracebacks. A mismatched checkpoint
+        that couldn't be reconstructed is never written into
+        `_model_cache`: letting it load is "usable" in neither this call nor
+        any later one.
         """
         if checkpoint_id not in self._entries:
             raise KeyError(f"unknown checkpoint id: {checkpoint_id!r}")
@@ -169,9 +179,18 @@ class ModelRegistry:
         except Exception as e:  # noqa: BLE001 -- turned into a clean error for the caller
             raise RuntimeError(f"checkpoint '{checkpoint_id}' failed to load: {e}") from e
 
-        if info.vocab_mismatch:
+        if info.vocab_mismatch and not info.reconstructed_vocab:
             raise RuntimeError(info.vocab_mismatch_message)
 
         entry["load_info"] = info
-        self._model_cache[checkpoint_id] = (model, vocab, self.device)
+        self._model_cache[checkpoint_id] = (model, vocab, self.device, info)
         return self._model_cache[checkpoint_id]
+
+    def metadata(self, checkpoint_id: str) -> dict:
+        """The scanned `checkpoint_metadata(...)` dict for `checkpoint_id`
+        (same object `list_checkpoints()` exposes), e.g. for pulling the
+        `encoder` name without a second model load. Raises `KeyError` for
+        an unknown id, same as `get_model`."""
+        if checkpoint_id not in self._entries:
+            raise KeyError(f"unknown checkpoint id: {checkpoint_id!r}")
+        return self._entries[checkpoint_id]["metadata"]

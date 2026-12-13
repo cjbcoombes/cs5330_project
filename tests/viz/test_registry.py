@@ -71,7 +71,7 @@ def test_relative_vocab_path_resolves_against_data_root(tmp_path, monkeypatch):
     assert meta["usable"] is True
     assert meta["vocab_mismatch"] is False
 
-    model, loaded_vocab, device = registry.get_model("run1")
+    model, loaded_vocab, device, _info = registry.get_model("run1:best")
     assert model is not None
     assert len(loaded_vocab) == len(vocab)
 
@@ -91,7 +91,7 @@ def test_get_model_rejects_vocab_mismatch_and_does_not_cache(tmp_path):
     registry = ModelRegistry(checkpoint_root, data_root=data_root)
 
     try:
-        registry.get_model("run1")
+        registry.get_model("run1:best")
         raised = False
     except RuntimeError as e:
         raised = True
@@ -99,7 +99,7 @@ def test_get_model_rejects_vocab_mismatch_and_does_not_cache(tmp_path):
 
     assert raised
     assert "vocab" in message.lower()
-    assert "run1" not in registry._model_cache
+    assert "run1:best" not in registry._model_cache
 
 
 def test_get_model_succeeds_and_caches_for_matching_checkpoint(tmp_path):
@@ -115,11 +115,11 @@ def test_get_model_succeeds_and_caches_for_matching_checkpoint(tmp_path):
 
     registry = ModelRegistry(checkpoint_root, data_root=data_root)
 
-    first = registry.get_model("run1")
-    second = registry.get_model("run1")
+    first = registry.get_model("run1:best")
+    second = registry.get_model("run1:best")
 
     assert first[0] is second[0]  # same cached model object, not reloaded
-    assert "run1" in registry._model_cache
+    assert "run1:best" in registry._model_cache
 
 
 def test_list_checkpoints_is_json_serializable_and_carries_usable(tmp_path):
@@ -143,5 +143,5 @@ def test_list_checkpoints_is_json_serializable_and_carries_usable(tmp_path):
     assert serialized
 
     by_id = {entry["id"]: entry["metadata"] for entry in listing}
-    assert by_id["run1"]["usable"] is True
-    assert by_id["run2"]["usable"] is False
+    assert by_id["run1:best"]["usable"] is True
+    assert by_id["run2:best"]["usable"] is False

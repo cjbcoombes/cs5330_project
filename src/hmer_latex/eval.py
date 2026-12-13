@@ -21,7 +21,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from hmer_latex.config import ExperimentConfig
-from hmer_latex.data.vocab import EOS, PAD, SOS, SOS_R2L, Vocab
+from hmer_latex.data.vocab import EOS, PAD, SOS, SOS_R2L, SPECIAL_TOKENS, Vocab
 from hmer_latex.metrics import expression_metrics
 from hmer_latex.models.model import HMERModel
 
@@ -45,6 +45,8 @@ class LoadInfo:
     unknown_config_keys: list[str] = field(default_factory=list)
     vocab_mismatch: bool = False
     vocab_mismatch_message: str | None = None
+    vocab_size: int | None = None
+    reconstructed_vocab: bool = False
 
 
 def amp_dtype(device: torch.device) -> torch.dtype | None:
@@ -89,6 +91,41 @@ def build_model(config: ExperimentConfig, vocab_size: int) -> HMERModel:
     )
 
 
+def _reconstruct_checkpoint_era_vocab(current: Vocab, ckpt_vocab_size: int) -> Vocab | None:
+    """Try to rebuild the vocab an older, smaller-vocab checkpoint actually
+    used, when the size gap is explained entirely by `SPECIAL_TOKENS` having
+    grown (e.g. `<sos_r2l>` being appended) since that checkpoint was saved.
+
+    Only ever returns a vocab when the arithmetic works out exactly:
+    `n = len(current) - ckpt_vocab_size` special tokens must have been
+    *appended* to `SPECIAL_TOKENS` (so the checkpoint-era specials were
+    `SPECIAL_TOKENS[:-n]`), and dropping them from the front must land on
+    `ckpt_vocab_size` precisely. Anything else (checkpoint has *more* tokens,
+    the gap is bigger than the special list can explain, or the arithmetic
+    just doesn't land exactly) returns None and the caller keeps the current
+    vocab with a plain mismatch warning instead of guessing.
+
+    Does not go through `Vocab(...)`/`Vocab.load(...)` -- both unconditionally
+    re-prepend the *current* `SPECIAL_TOKENS`, which would silently undo this.
+    """
+    n = len(current) - ckpt_vocab_size
+    if n < 1:
+        return None
+    if len(SPECIAL_TOKENS) - n < 1:
+        return None
+
+    reconstructed_specials = SPECIAL_TOKENS[: len(SPECIAL_TOKENS) - n]
+    non_special = [t for t in current.itos if t not in SPECIAL_TOKENS]
+    itos = reconstructed_specials + non_special
+    if len(itos) != ckpt_vocab_size:
+        return None
+
+    vocab = Vocab.__new__(Vocab)
+    vocab.itos = itos
+    vocab.stoi = {tok: i for i, tok in enumerate(itos)}
+    return vocab
+
+
 def load_for_inference(
     checkpoint_path: str | Path,
     device: torch.device,
@@ -109,13 +146,13 @@ def load_for_inference(
       With `strict=True` (the default) that KeyError propagates, matching
       the old behavior. With `strict=False` the offending key is skipped
       and recorded in `LoadInfo.unknown_config_keys` instead of crashing.
-    - Its `decoder.embed.weight` (and `decoder.proj`) were sized for a
-      smaller vocab than the current `vocab.json` -- e.g. after `<sos_r2l>`
-      was added to `SPECIAL_TOKENS`. Rather than let `load_state_dict` raise
-      an opaque "size mismatch" `RuntimeError`, the model is constructed at
-      the checkpoint's own vocab size (so the weights load cleanly) and
-      `LoadInfo.vocab_mismatch`/`vocab_mismatch_message` flag that token ids
-      in this model may not line up with the current vocab.
+      `LoadInfo.vocab_mismatch` is set. If the size gap is explained
+      *exactly* by `SPECIAL_TOKENS` having grown a suffix since (see
+      `_reconstruct_checkpoint_era_vocab`), the checkpoint-era vocab is
+      reconstructed and returned instead of the current one -- restoring
+      correct id->token decoding -- and `LoadInfo.reconstructed_vocab` is
+      set. Otherwise the current vocab is returned as before, with
+      `vocab_mismatch_message` warning that token ids may not align.
 
     `vocab_path`, when given, overrides both `blob["vocab_path"]` and
     `config.data.vocab_path`. The checkpoint stores that path as whatever the
@@ -149,18 +186,33 @@ def load_for_inference(
     ckpt_vocab_size = state[_VOCAB_SIZED_KEY].shape[0] if _VOCAB_SIZED_KEY in state else vocab_size
     if ckpt_vocab_size != vocab_size:
         info.vocab_mismatch = True
-        info.vocab_mismatch_message = (
-            f"checkpoint '{checkpoint_path}' was trained with a "
-            f"{ckpt_vocab_size}-token vocab, but '{vocab_path}' currently has "
-            f"{vocab_size} tokens. Loading at the checkpoint's own vocab size "
-            "so the weights load -- token ids from this model may not align "
-            "with the current vocab."
-        )
+        reconstructed = _reconstruct_checkpoint_era_vocab(vocab, ckpt_vocab_size)
+        if reconstructed is not None:
+            removed = SPECIAL_TOKENS[len(SPECIAL_TOKENS) - (len(vocab) - ckpt_vocab_size) :]
+            info.reconstructed_vocab = True
+            info.vocab_mismatch_message = (
+                f"checkpoint '{checkpoint_path}' was trained with a "
+                f"{ckpt_vocab_size}-token vocab, but '{vocab_path}' currently has "
+                f"{vocab_size} tokens. Loaded against a reconstructed "
+                f"{ckpt_vocab_size}-token vocab (current specials minus the "
+                f"{len(removed)} added since: {', '.join(removed)}), so token ids "
+                "decode correctly."
+            )
+            vocab = reconstructed
+        else:
+            info.vocab_mismatch_message = (
+                f"checkpoint '{checkpoint_path}' was trained with a "
+                f"{ckpt_vocab_size}-token vocab, but '{vocab_path}' currently has "
+                f"{vocab_size} tokens. Loading at the checkpoint's own vocab size "
+                "so the weights load -- token ids from this model may not align "
+                "with the current vocab."
+            )
         vocab_size = ckpt_vocab_size
 
     model = build_model(config, vocab_size).to(device)
     model.load_state_dict(state)
     model.eval()
+    info.vocab_size = vocab_size
 
     return model, vocab, config, info
 
@@ -258,6 +310,14 @@ def checkpoint_metadata(path: str | Path, vocab_path: str | Path | None = None) 
     that loads cleanly but can only do so by silently decoding through the
     wrong vocab (see the CROHME-era checkpoints vs. the post-canonicalization
     vocab.json) is not something the viz should offer without a loud warning.
+
+    `encoder` is read defensively too (`config.model.encoder`, or None if
+    `config` is missing or shaped unexpectedly -- e.g. `baseline_0`, which
+    has no `config` at all). `vocab_mismatch`/`vocab_mismatch_message`/
+    `vocab_size` mirror the `LoadInfo` from the internal trial
+    `load_for_inference` call (never surfaced before this), so callers can
+    tell a checkpoint that loads cleanly from one that loaded against a
+    reconstructed or merely size-mismatched vocab.
     """
     result: dict = {
         "epoch": None,
@@ -268,6 +328,7 @@ def checkpoint_metadata(path: str | Path, vocab_path: str | Path | None = None) 
         "vocab_path": None,
         "loadable": False,
         "load_error": None,
+        "encoder": None,
         "vocab_size": None,
         "checkpoint_vocab_size": None,
         "vocab_mismatch": False,
@@ -287,6 +348,12 @@ def checkpoint_metadata(path: str | Path, vocab_path: str | Path | None = None) 
         result[key] = blob.get(key)
     result["config"] = blob.get("config")
     result["vocab_path"] = blob.get("vocab_path")
+    try:
+        model_cfg = blob.get("config")
+        model_cfg = model_cfg.get("model") if isinstance(model_cfg, dict) else None
+        result["encoder"] = model_cfg.get("encoder") if isinstance(model_cfg, dict) else None
+    except Exception:  # noqa: BLE001 -- deliberately broad, see docstring
+        result["encoder"] = None
 
     try:
         _model, vocab, _config, info = load_for_inference(

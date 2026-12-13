@@ -35,6 +35,23 @@
     .match-true { color: #1a7a1a; }
     .match-false { color: #a11616; }
     #error-box { color: #a11616; margin-top: 0.5rem; }
+    #vocab-warning-box {
+      margin-top: 0.5rem;
+      padding: 0.5rem 0.75rem;
+      border-radius: 4px;
+      font-size: 0.85rem;
+      border: 1px solid transparent;
+    }
+    #vocab-warning-box.vocab-warning-info {
+      background: #fbf3e3;
+      border-color: #e0c88a;
+      color: #8a6d1f;
+    }
+    #vocab-warning-box.vocab-warning-severe {
+      background: #fbd4d4;
+      border-color: #e0a0a0;
+      color: #a11616;
+    }
     section { margin-top: 1.25rem; }
     section > label, section > h2 { display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.25rem; }
     .attn-hint { font-size: 0.8rem; color: #666; font-weight: 400; margin-left: 0.4rem; }
@@ -272,6 +289,7 @@
   </div>
 
   <div id="error-box"></div>
+  <div id="vocab-warning-box" hidden></div>
 
   <section>
     <label>Predicted LaTeX</label>
