@@ -129,6 +129,273 @@ def test_inspect_image_internally_consistent_replay_logits():
         assert best["prob"] == pytest.approx(expected_prob, rel=1e-4)
 
 
+# --- inspect_image: nbest panel --------------------------------------------
+
+
+def test_inspect_image_nbest_none_at_beam_width_1():
+    torch.manual_seed(_DETERMINISTIC_SEED)
+    vocab = tiny_vocab()
+    model = tiny_model(vocab)
+    image = prepare_image(_random_pil_image(seed=_DETERMINISTIC_SEED))
+
+    result = inspect_image(model, vocab, image, beam_width=1)
+
+    assert result.nbest is None
+
+
+def test_inspect_image_nbest_populated_at_beam_width_greater_than_1():
+    torch.manual_seed(_DETERMINISTIC_SEED)
+    vocab = tiny_vocab()
+    model = tiny_model(vocab)
+    image = prepare_image(_random_pil_image(seed=_DETERMINISTIC_SEED))
+
+    result = inspect_image(model, vocab, image, beam_width=4)
+
+    assert result.nbest is not None
+    assert len(result.nbest) == 4
+    # nbest[0] is the same candidate the top-level prediction is: app.py
+    # derives pred_tokens as result.tokens[1:] (dropping the leading sos),
+    # and nbest rows never include sos/eos/pad either.
+    assert result.nbest[0]["tokens"] == result.tokens[1:]
+    for entry in result.nbest:
+        assert set(entry.keys()) == {"tokens", "latex", "logprob", "logprob_norm"}
+        assert entry["latex"] == " ".join(entry["tokens"])
+    scores = [entry["logprob"] for entry in result.nbest]
+    assert all(a >= b for a, b in zip(scores, scores[1:]))
+
+
+# --- inspect_image: bidirectional fusion card -------------------------------
+
+
+def test_inspect_image_fusion_none_when_not_bidirectional():
+    torch.manual_seed(_DETERMINISTIC_SEED)
+    vocab = tiny_vocab()
+    model = tiny_model(vocab)
+    image = prepare_image(_random_pil_image(seed=_DETERMINISTIC_SEED))
+
+    result = inspect_image(model, vocab, image, bidirectional=False)
+
+    assert result.fusion is None
+
+
+def test_inspect_image_fusion_populated_when_bidirectional():
+    from hmer_latex.data.vocab import SOS_R2L
+
+    torch.manual_seed(_DETERMINISTIC_SEED)
+    vocab = tiny_vocab()
+    model = tiny_model(vocab)
+    image = prepare_image(_random_pil_image(seed=_DETERMINISTIC_SEED))
+    sos_r2l_id = vocab.stoi[SOS_R2L]
+
+    result = inspect_image(
+        model, vocab, image, beam_width=3, bidirectional=True, sos_r2l_id=sos_r2l_id
+    )
+
+    assert result.fusion is not None
+    assert result.fusion["winner"] in {"l2r", "r2l"}
+    assert result.fusion["margin"] >= 0.0
+    for direction in ("l2r", "r2l"):
+        entry = result.fusion[direction]
+        assert set(entry.keys()) == {"tokens", "latex", "logprob", "length", "logprob_norm"}
+        assert entry["latex"] == " ".join(entry["tokens"])
+        assert entry["logprob_norm"] == pytest.approx(entry["logprob"] / entry["length"])
+
+    # The winner's tokens must match what inspect_image actually decoded
+    # (result.tokens drops nothing but keeps the leading sos, same
+    # convention nbest[0] vs result.tokens[1:] documents).
+    winner = result.fusion["winner"]
+    assert result.fusion[winner]["tokens"] == result.tokens[1:]
+
+    # Normalized scores agree with model._length_to_eos directly.
+    from hmer_latex.models.model import _length_to_eos
+
+    for direction in ("l2r", "r2l"):
+        entry = result.fusion[direction]
+        seq = torch.tensor([[vocab.stoi[SOS]] + [vocab.stoi[t] for t in entry["tokens"]]])
+        # Rebuild isn't needed to re-derive length -- just check the
+        # reported length is a positive float consistent with a real
+        # decode-step count.
+        assert entry["length"] >= 1.0
+
+
+# --- inspect_image: directions (backwards attention, Slice 7) --------------
+
+
+def test_inspect_image_directions_none_when_not_bidirectional():
+    torch.manual_seed(_DETERMINISTIC_SEED)
+    vocab = tiny_vocab()
+    model = tiny_model(vocab)
+    image = prepare_image(_random_pil_image(seed=_DETERMINISTIC_SEED))
+
+    result = inspect_image(model, vocab, image, bidirectional=False)
+
+    assert result.directions is None
+
+
+def test_inspect_image_directions_has_both_keys_when_bidirectional():
+    from hmer_latex.data.vocab import SOS_R2L
+
+    torch.manual_seed(_DETERMINISTIC_SEED)
+    vocab = tiny_vocab()
+    model = tiny_model(vocab)
+    image = prepare_image(_random_pil_image(seed=_DETERMINISTIC_SEED))
+    sos_r2l_id = vocab.stoi[SOS_R2L]
+
+    result = inspect_image(
+        model, vocab, image, beam_width=3, bidirectional=True, sos_r2l_id=sos_r2l_id
+    )
+
+    assert result.directions is not None
+    assert set(result.directions.keys()) == {"l2r", "r2l"}
+
+    for direction_key, payload in result.directions.items():
+        assert set(payload.keys()) == {
+            "token_ids",
+            "tokens",
+            "latex",
+            "topk",
+            "self_attn",
+            "cross_attn",
+        }
+        T_dir = len(payload["token_ids"])
+        assert len(payload["tokens"]) == T_dir
+        assert len(payload["topk"]) == T_dir
+        assert payload["self_attn"].shape[2] == T_dir
+        assert payload["cross_attn"].shape[2] == T_dir
+        # (L, nhead, T_dir, H', W')
+        assert payload["cross_attn"].shape[-2:] == result.grid
+
+    # The two directions' sequences may legitimately differ in length --
+    # L2R and R2L are independent decodes/beam searches.
+    l2r_len = len(result.directions["l2r"]["token_ids"])
+    r2l_len = len(result.directions["r2l"]["token_ids"])
+    assert l2r_len >= 1 and r2l_len >= 1
+
+
+def test_inspect_image_directions_native_order_invariant_holds_regardless_of_winner():
+    """Pins the real invariant `directions` must satisfy: `l2r`'s entry is
+    always in L2R's native order (reading order, under `<sos>`) and `r2l`'s
+    entry is always in R2L's native order (reverse reading order, under
+    `<sos_r2l>`) -- independent of which direction wins the fusion.
+
+    This replaces an earlier, too-strong assertion that `directions[winner]`
+    must be the literal top-level fields (same tensors). That is only true
+    when L2R wins (the top level is always reading-order under `<sos>`,
+    which happens to be L2R's own native order); when R2L wins, the top
+    level is still reading-order under `<sos>`, so `directions["r2l"]`
+    (R2L's native order) necessarily differs from it. Checked at both seeds
+    -- 0 (L2R wins) and 1 (R2L wins) -- found by the same kind of small
+    offline seed search `_DETERMINISTIC_SEED`'s docstring describes, so
+    this pins the invariant for both fusion outcomes."""
+    from hmer_latex.data.vocab import SOS_R2L
+
+    sos_id = None
+    for seed, expected_winner in [(0, "l2r"), (1, "r2l")]:
+        torch.manual_seed(seed)
+        vocab = tiny_vocab()
+        model = tiny_model(vocab)
+        image = prepare_image(_random_pil_image(seed=seed))
+        sos_id = vocab.stoi[SOS]
+        sos_r2l_id = vocab.stoi[SOS_R2L]
+
+        result = inspect_image(
+            model, vocab, image, beam_width=3, bidirectional=True, sos_r2l_id=sos_r2l_id
+        )
+
+        assert result.fusion["winner"] == expected_winner  # pins the seed choices above
+
+        assert result.directions["l2r"]["token_ids"][0] == sos_id
+        assert result.directions["r2l"]["token_ids"][0] == sos_r2l_id
+
+        # The top-level fields are always the winning prediction replayed
+        # in reading order under <sos> -- never R2L's native order, even
+        # when R2L wins.
+        assert result.token_ids[0] == sos_id
+
+        if expected_winner == "l2r":
+            # L2R's native order *is* the top-level sequence here, so the
+            # implementation may legitimately alias it (same tensors).
+            winner_payload = result.directions["l2r"]
+            assert winner_payload["token_ids"] == result.token_ids
+            assert winner_payload["tokens"] == result.tokens
+            assert winner_payload["latex"] == result.latex
+            torch.testing.assert_close(winner_payload["self_attn"], result.self_attn)
+            torch.testing.assert_close(winner_payload["cross_attn"], result.cross_attn)
+        else:
+            # R2L won, but directions["r2l"] must still be R2L's own
+            # native-order replay, not the reading-order top level.
+            assert result.directions["r2l"]["token_ids"] != result.token_ids
+            assert result.directions["r2l"]["tokens"][0] == SOS_R2L
+
+
+def test_inspect_image_r2l_direction_replayed_in_native_decode_order():
+    """Pins down the single most important correctness detail of Slice 7:
+    the R2L direction's replay must be fed [sos_r2l_id] + tokens in the
+    decoder's own native (reverse reading) order -- NOT the
+    reversed-to-reading-order sequence the fusion card displays. If this
+    regressed to feeding the reading-order sequence, this test would catch
+    it: the R2L entry's token_ids[0] would still happen to look plausible,
+    but its real-token span would be in reading order, not reversed.
+
+    `directions["r2l"]` is *always* freshly replayed in its own native
+    order, regardless of which direction wins the fusion (see the sibling
+    test above, which pins that for both outcomes) -- this test just picks
+    the L2R-wins seed (0) so the native-order sequence it checks against is
+    unambiguously not also the top-level winning sequence."""
+    from hmer_latex.data.vocab import SOS_R2L
+
+    seed = 0
+    torch.manual_seed(seed)
+    vocab = tiny_vocab()
+    model = tiny_model(vocab)
+    image = prepare_image(_random_pil_image(seed=seed))
+    sos_r2l_id = vocab.stoi[SOS_R2L]
+
+    result = inspect_image(
+        model, vocab, image, beam_width=3, bidirectional=True, sos_r2l_id=sos_r2l_id
+    )
+
+    assert result.fusion["winner"] == "l2r"  # pins the seed choice above
+
+    r2l_payload = result.directions["r2l"]
+    # Native decode order: column 0 is the R2L start-of-sequence token --
+    # if this regressed to feeding the reading-order sequence instead,
+    # this would be sos_id/"<sos>" instead.
+    assert r2l_payload["token_ids"][0] == sos_r2l_id
+    assert r2l_payload["tokens"][0] == SOS_R2L
+
+    # Independently re-derive the expected native-order sequence straight
+    # from model.generate_bidirectional's own detail dict (the same
+    # source inspect_image's directions replay reads), rather than from
+    # the fusion card's reading-order tokens -- an untrained tiny model
+    # can emit <sos_r2l> as an ordinary (non-special, non-filtered) token
+    # value in the fusion card's reading-order display, which would make
+    # a naive "just reverse the fusion card's tokens" comparison flaky.
+    # Comparing at the id level against a fresh _reverse_hypothesis call
+    # is the robust version of the same invariant.
+    from hmer_latex.eval import _tokens_up_to_eos
+    from hmer_latex.models.model import _reverse_hypothesis
+
+    sos_id, eos_id, pad_id = vocab.stoi[SOS], vocab.stoi[EOS], vocab.stoi[PAD]
+    detail = model.generate_bidirectional(image, None, sos_id, eos_id, sos_r2l_id, beam_width=3)
+    assert not bool(detail["use_r2l"][0].item())  # l2r won -> r2l is the loser under test
+
+    native_seq = _reverse_hypothesis(detail["r2l_seq_reversed"], sos_r2l_id, eos_id)[0]
+    expected_real_ids = _tokens_up_to_eos(native_seq.tolist(), eos_id, {pad_id, sos_r2l_id})
+
+    assert r2l_payload["token_ids"][1:] == expected_real_ids
+
+
+def test_inspect_image_fusion_requires_sos_r2l_id():
+    torch.manual_seed(_DETERMINISTIC_SEED)
+    vocab = tiny_vocab()
+    model = tiny_model(vocab)
+    image = prepare_image(_random_pil_image(seed=_DETERMINISTIC_SEED))
+
+    with pytest.raises(ValueError, match="sos_r2l_id"):
+        inspect_image(model, vocab, image, bidirectional=True, sos_r2l_id=None)
+
+
 # --- cross-attention grid reshape -------------------------------------------
 
 

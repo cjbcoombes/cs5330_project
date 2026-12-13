@@ -170,8 +170,29 @@ class HMERModel(nn.Module):
         additional log-prob), so the tail past a row's first eos_id is a
         run of eos_id -- the same shape _tokens_up_to_eos already expects.
         """
-        seqs, _ = self._beam_search(images, img_pad_mask, sos_id, eos_id, beam_width)
-        return seqs
+        seqs, scores = self._beam_search(images, img_pad_mask, sos_id, eos_id, beam_width)
+        best_seqs, _ = _best_beam(seqs, scores)
+        return best_seqs
+
+    def beam_candidates(
+        self,
+        images: torch.Tensor,
+        img_pad_mask: torch.Tensor | None,
+        sos_id: int,
+        eos_id: int,
+        beam_width: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """All K final beams, not just the winner -- for an n-best panel.
+
+        -> (seqs (B, K, T), scores (B, K)), each row's K candidates sorted
+        by score descending (so column 0 is what generate_beam would have
+        returned).
+        """
+        seqs, scores = self._beam_search(images, img_pad_mask, sos_id, eos_id, beam_width)
+        scores, order = scores.sort(dim=1, descending=True)
+        T = seqs.shape[-1]
+        seqs = torch.gather(seqs, 1, order.unsqueeze(-1).expand(-1, -1, T))
+        return seqs, scores
 
     def _beam_search(
         self,
@@ -181,9 +202,11 @@ class HMERModel(nn.Module):
         eos_id: int,
         beam_width: int = 1,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """generate_beam's implementation, also returning each row's winning
-        cumulative log-likelihood (B,) -- needed by generate()'s L2R/R2L
-        fusion to compare hypotheses across directions.
+        """Batched beam search, returning every final beam (not just the
+        winner) -- `seqs` (B, K, T) and `scores` (B, K). generate_beam() and
+        beam_candidates() both call this and then pick/sort; generate()'s
+        bidirectional fusion also needs the winning score per direction, via
+        _best_beam below.
         """
         B = images.shape[0]
         V = self.decoder.vocab_size
@@ -234,12 +257,7 @@ class HMERModel(nn.Module):
             if finished.all():
                 break
 
-        best = scores.argmax(dim=1)
-        best_seqs = torch.gather(
-            seqs, 1, best.view(B, 1, 1).expand(B, 1, seqs.shape[-1])
-        ).squeeze(1)
-        best_scores = torch.gather(scores, 1, best.view(B, 1)).squeeze(1)
-        return best_seqs, best_scores
+        return seqs, scores
 
     def generate_greedy(
         self,
@@ -270,6 +288,12 @@ class HMERModel(nn.Module):
         sos_r2l_id) and, per sample, keeps whichever direction's hypothesis
         has the higher length-normalized log-likelihood -- BTTR's L2R/R2L
         fusion.
+
+        Signature and return value are unchanged by the existence of
+        `generate_bidirectional` below -- `eval.evaluate` calls this on the
+        hot path for whole-split scoring, so the bidirectional branch here
+        is now just a thin delegate to it (`detail["seq"]` is exactly what
+        this used to compute inline).
         """
         with torch.no_grad():
             if not bidirectional:
@@ -278,27 +302,91 @@ class HMERModel(nn.Module):
             if sos_r2l_id is None:
                 raise ValueError("bidirectional=True requires sos_r2l_id")
 
-            l2r_seqs, l2r_scores = self._beam_search(
-                images, img_pad_mask, sos_id, eos_id, beam_width
+            detail = self.generate_bidirectional(
+                images, img_pad_mask, sos_id, eos_id, sos_r2l_id, beam_width=beam_width
             )
-            r2l_seqs, r2l_scores = self._beam_search(
-                images, img_pad_mask, sos_r2l_id, eos_id, beam_width
+            return detail["seq"]
+
+    def generate_bidirectional(
+        self,
+        images: torch.Tensor,
+        img_pad_mask: torch.Tensor | None,
+        sos_id: int,
+        eos_id: int,
+        sos_r2l_id: int,
+        *,
+        beam_width: int = 1,
+    ) -> dict:
+        """Decode both L2R and R2L and fuse them -- the full detail behind
+        `generate(..., bidirectional=True)`'s fusion decision, exposed so a
+        caller (the viz tool's fusion card, via `inspect.py`) can see the
+        *losing* hypothesis too, not just the winner `generate` returns.
+
+        -> a dict:
+            "seq": (B, T) the fused winning sequence -- bit-identical to
+                what `generate(..., bidirectional=True, beam_width=
+                beam_width)` returns for the same inputs.
+            "l2r_seq": (B, T) the L2R beam's own winning sequence (not
+                padded to "seq"'s T -- whatever `_beam_search` produced for
+                that direction).
+            "l2r_score": (B,) its raw cumulative log-likelihood.
+            "l2r_len": (B,) `_length_to_eos` for `l2r_seq`.
+            "r2l_seq_reversed": (B, T) the R2L beam's winning sequence,
+                reversed back to normal (L2R) reading order via
+                `_reverse_hypothesis` -- column 0 is sos_id, directly
+                comparable to `l2r_seq`.
+            "r2l_score": (B,) its raw cumulative log-likelihood (reversing
+                doesn't change the score -- it's the same beam, re-ordered).
+            "r2l_len": (B,) `_length_to_eos` for `r2l_seq_reversed`.
+            "use_r2l": (B,) bool, True wherever the R2L hypothesis won the
+                length-normalized comparison.
+        """
+        with torch.no_grad():
+            l2r_seqs, l2r_scores = _best_beam(
+                *self._beam_search(images, img_pad_mask, sos_id, eos_id, beam_width)
             )
-            r2l_seqs = _reverse_hypothesis(r2l_seqs, sos_id, eos_id)
+            r2l_seqs, r2l_scores = _best_beam(
+                *self._beam_search(images, img_pad_mask, sos_r2l_id, eos_id, beam_width)
+            )
+            r2l_seqs_reversed = _reverse_hypothesis(r2l_seqs, sos_id, eos_id)
 
             l2r_len = _length_to_eos(l2r_seqs, eos_id)
-            r2l_len = _length_to_eos(r2l_seqs, eos_id)
+            r2l_len = _length_to_eos(r2l_seqs_reversed, eos_id)
             # Length-normalized, so a short confident hypothesis in one
             # direction isn't unfairly penalized against a long one in the
             # other -- raw cumulative log-probs aren't comparable across
             # sequences of different length.
             use_r2l = (r2l_scores / r2l_len) > (l2r_scores / l2r_len)
 
-            T = max(l2r_seqs.shape[1], r2l_seqs.shape[1])
-            l2r_seqs = _pad_with_eos(l2r_seqs, eos_id, T)
-            r2l_seqs = _pad_with_eos(r2l_seqs, eos_id, T)
+            T = max(l2r_seqs.shape[1], r2l_seqs_reversed.shape[1])
+            l2r_padded = _pad_with_eos(l2r_seqs, eos_id, T)
+            r2l_padded = _pad_with_eos(r2l_seqs_reversed, eos_id, T)
+            seq = torch.where(use_r2l.unsqueeze(-1), r2l_padded, l2r_padded)
 
-            return torch.where(use_r2l.unsqueeze(-1), r2l_seqs, l2r_seqs)
+            return {
+                "seq": seq,
+                "l2r_seq": l2r_seqs,
+                "l2r_score": l2r_scores,
+                "l2r_len": l2r_len,
+                "r2l_seq_reversed": r2l_seqs_reversed,
+                "r2l_score": r2l_scores,
+                "r2l_len": r2l_len,
+                "use_r2l": use_r2l,
+            }
+
+
+def _best_beam(seqs: torch.Tensor, scores: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Collapse _beam_search's full (B, K, T) seqs / (B, K) scores to each
+    row's single winning beam -- (B, T), (B,). Shared by generate_beam() and
+    generate()'s bidirectional fusion, both of which only ever want the top
+    beam per direction.
+    """
+    best = scores.argmax(dim=1)
+    best_seqs = torch.gather(
+        seqs, 1, best.view(-1, 1, 1).expand(-1, 1, seqs.shape[-1])
+    ).squeeze(1)
+    best_scores = torch.gather(scores, 1, best.view(-1, 1)).squeeze(1)
+    return best_seqs, best_scores
 
 
 def _length_to_eos(seqs: torch.Tensor, eos_id: int) -> torch.Tensor:

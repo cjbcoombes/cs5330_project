@@ -202,7 +202,38 @@ class Vocab:
         Path(path).write_text(json.dumps(self.itos, indent=2))
 
     @classmethod
+    def _from_itos(cls, itos: list[str]) -> "Vocab":
+        """Build a Vocab from an itos list taken verbatim -- no
+        `SPECIAL_TOKENS` prepending. Unlike `cls(...)`, this does not route
+        through `__init__`, which unconditionally re-prepends the *current*
+        `SPECIAL_TOKENS` and would silently corrupt an already-correct,
+        on-disk ordering (e.g. a checkpoint-era vocab saved before
+        `SOS_R2L` existed)."""
+        vocab = cls.__new__(cls)
+        vocab.itos = itos
+        vocab.stoi = {tok: i for i, tok in enumerate(itos)}
+        return vocab
+
+    @classmethod
     def load(cls, path: Path) -> "Vocab":
+        """Load a vocab from a JSON list of tokens written by `Vocab.save`
+        (or by any other code producing that same format).
+
+        Contract: if the file's list already contains at least one member of
+        `SPECIAL_TOKENS`, it is trusted *verbatim* as `itos` -- this is the
+        normal case, since `Vocab.save` always writes `self.itos`, which
+        always includes the specials, so any file this codebase writes
+        round-trips exactly. Otherwise (no specials present at all -- a
+        genuinely pre-specials file, e.g. a bare sorted symbol list) today's
+        specials are prepended, matching the historical behavior.
+
+        This must NOT silently re-prepend `SPECIAL_TOKENS` onto a file that
+        already has its own (possibly older, shorter) special-token prefix --
+        doing so previously turned a 138-token on-disk vocab back into a
+        139-token one by reinserting `<sos_r2l>`, which is exactly the bug
+        this contract fixes.
+        """
         itos = json.loads(Path(path).read_text())
-        non_special = [t for t in itos if t not in SPECIAL_TOKENS]
-        return cls(non_special)
+        if any(tok in SPECIAL_TOKENS for tok in itos):
+            return cls._from_itos(itos)
+        return cls(itos)

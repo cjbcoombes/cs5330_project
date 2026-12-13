@@ -38,11 +38,30 @@ const selfAttnLabel = document.getElementById("self-attn-label");
 const selfAttnStrip = document.getElementById("self-attn-strip");
 const layerSelect = document.getElementById("layer-select");
 const headSelect = document.getElementById("head-select");
+const directionToggleContainer = document.getElementById("direction-toggle-container");
+const directionSelect = document.getElementById("direction-select");
 const showAllHeadsCheckbox = document.getElementById("show-all-heads-checkbox");
 const allHeadsGrid = document.getElementById("all-heads-grid");
 const topkLabel = document.getElementById("topk-label");
 const topkPanel = document.getElementById("topk-panel");
 const vocabWarningBox = document.getElementById("vocab-warning-box");
+const beamWidthInput = document.getElementById("beam-width-input");
+const bidirectionalCheckbox = document.getElementById("bidirectional-checkbox");
+const bidirectionalWarningBox = document.getElementById("bidirectional-warning-box");
+const nbestPanel = document.getElementById("nbest-panel");
+const nbestList = document.getElementById("nbest-list");
+const fusionPanel = document.getElementById("fusion-panel");
+const fusionRows = document.getElementById("fusion-rows");
+const fusionMargin = document.getElementById("fusion-margin");
+const fusionWinnerStrip = document.getElementById("fusion-winner-strip");
+const fusionDiffBox = document.getElementById("fusion-diff-box");
+
+// checkpoint id -> its /api/checkpoints metadata, populated by
+// loadCheckpoints. Read by applyCheckpointDecodeDefaults (on load and on
+// every checkpoint-select change) so the beam-width input and
+// bidirectional checkbox always reset to *this* checkpoint's own
+// decode_defaults (registry.py) without a second network round trip.
+let checkpointsMetadata = {};
 
 // Full last /api/infer response (includes cross_attn/self_attn/grid/stride/
 // image_size/preprocessed_image), plus which predicted token is "active" --
@@ -51,6 +70,13 @@ const vocabWarningBox = document.getElementById("vocab-warning-box");
 // -1 = have a result but nothing hovered/clicked yet (no panels shown).
 let lastResult = null;
 let activeTokenIndex = -1;
+
+// Which direction's attention/topk the three panels below currently show
+// -- "l2r" | "r2l", or null when the last result wasn't bidirectional (no
+// `directions` to toggle between). Reset to the winning direction on
+// every new run (see runInference), never carried over from a previous
+// result. Read exclusively through currentView() below.
+let activeDirection = null;
 
 // Drawing state for the "Draw" input mode: `strokes` is `number[][][]`
 // (strokes -> points -> [x, y]), in canvas-pixel coordinates (the backend
@@ -102,10 +128,11 @@ function currentSource() {
 }
 
 // Shows/hides the vocab-staleness banner near the prediction output, based
-// on the /api/infer response's vocab_mismatch/reconstructed_vocab/
-// vocab_mismatch_message fields. Hidden whenever vocab_mismatch is
-// absent/false (including before any run), so a clean checkpoint never
-// shows a stale warning left over from a previous run.
+// on the /api/infer response's vocab_mismatch/vocab_mismatch_message fields.
+// Hidden whenever vocab_mismatch is absent/false (including before any
+// run), so a clean checkpoint never shows a stale warning left over from a
+// previous run. Any mismatch is severe -- there is no reconstructed-vocab
+// fallback anymore, so a mismatch always means token ids may not align.
 function updateVocabWarning(body) {
   if (!body || !body.vocab_mismatch) {
     vocabWarningBox.hidden = true;
@@ -115,15 +142,49 @@ function updateVocabWarning(body) {
   }
   vocabWarningBox.hidden = false;
   const message = body.vocab_mismatch_message || "this checkpoint's vocab does not match the current vocab.";
-  if (body.reconstructed_vocab) {
-    vocabWarningBox.classList.add("vocab-warning-info");
-    vocabWarningBox.classList.remove("vocab-warning-severe");
-    vocabWarningBox.textContent = `⚠ running against a reconstructed checkpoint-era vocab (decode is correct): ${message}`;
-  } else {
-    vocabWarningBox.classList.add("vocab-warning-severe");
-    vocabWarningBox.classList.remove("vocab-warning-info");
-    vocabWarningBox.textContent = `⚠ vocab mismatch -- token ids may not align, treat this output as suspect: ${message}`;
-  }
+  vocabWarningBox.classList.add("vocab-warning-severe");
+  vocabWarningBox.classList.remove("vocab-warning-info");
+  vocabWarningBox.textContent = `⚠ vocab mismatch -- token ids may not align, treat this output as suspect: ${message}`;
+}
+
+// Shows/hides the "this checkpoint never learned R2L" caveat -- separate
+// from updateVocabWarning's vocab-mismatch banner (reuses the same
+// .warning-box/.vocab-warning-info styling, see index.html) because it's
+// triggered by a *checkbox* the user ticks, not by anything the backend
+// reports. Only relevant for a checkpoint whose vocab has <sos_r2l> (so
+// the checkbox is enabled) but whose stored config says it was trained
+// unidirectionally -- ticking it there decodes an R2L path the model
+// never learned, which measurably "wins" the fusion on pure noise for at
+// least one real checkpoint (bttr_run1_scratch3, 16/50 curated samples).
+function updateBidirectionalWarning() {
+  const meta = checkpointsMetadata[checkpointSelect.value] || {};
+  const showWarning =
+    bidirectionalCheckbox.checked && meta.supports_bidirectional && !meta.bidirectional;
+  bidirectionalWarningBox.hidden = !showWarning;
+  bidirectionalWarningBox.textContent = showWarning
+    ? "⚠ this checkpoint was trained unidirectionally (L2R only) -- its R2L decode is untrained, and the bidirectional fusion result is not meaningful."
+    : "";
+}
+
+// Resets the beam-width input and bidirectional checkbox to the selected
+// checkpoint's own decode_defaults (folded into /api/checkpoints metadata
+// by registry.py -- beam_width always 5, bidirectional read from that
+// checkpoint's *stored config*, never the run name). The checkbox is
+// hard-disabled when the checkpoint's vocab has no <sos_r2l> at all (e.g.
+// row_lstm_run1's 138-token vocab) -- there is no decode to run in that
+// case, enabled-but-unchecked is not an option. Otherwise it starts at
+// whatever the checkpoint actually trained with, enabled either way.
+function applyCheckpointDecodeDefaults() {
+  const meta = checkpointsMetadata[checkpointSelect.value] || {};
+  const defaults = {
+    beam_width: meta.beam_width ?? 5,
+    bidirectional: meta.bidirectional ?? false,
+    supports_bidirectional: meta.supports_bidirectional ?? false,
+  };
+  beamWidthInput.value = String(defaults.beam_width);
+  bidirectionalCheckbox.checked = defaults.bidirectional;
+  bidirectionalCheckbox.disabled = !defaults.supports_bidirectional;
+  updateBidirectionalWarning();
 }
 
 function isDrawMode() {
@@ -295,8 +356,10 @@ async function loadCheckpoints() {
   const res = await fetch("/api/checkpoints");
   const checkpoints = await res.json();
   checkpointSelect.innerHTML = "";
+  checkpointsMetadata = {};
   for (const ckpt of checkpoints) {
     const meta = ckpt.metadata || {};
+    checkpointsMetadata[ckpt.id] = meta;
     const option = document.createElement("option");
     option.value = ckpt.id;
 
@@ -337,6 +400,7 @@ async function loadCheckpoints() {
   // Prefer the first usable checkpoint as the default selection.
   const firstUsable = Array.from(checkpointSelect.options).find((o) => !o.disabled);
   if (firstUsable) checkpointSelect.value = firstUsable.value;
+  applyCheckpointDecodeDefaults();
   updateRunButtonState();
 }
 
@@ -653,19 +717,31 @@ function applyConfidenceTint(span, predIdx, topk) {
 // truth to align against -- render plain, undecorated (but still
 // hoverable/clickable, still confidence-tinted) chips for each predicted
 // token instead of calling into the align_tokens-derived diff rendering.
-function renderDiffTokens(diff, predTokens, refTokens, topk) {
-  diffBox.innerHTML = "";
+//
+// `container` is the `.diff-box` element to render into -- parameterized
+// (rather than hardcoded to the top-level `diffBox`) so the fusion card's
+// L2R-vs-R2L diff can reuse this exact rendering path instead of a second
+// implementation. `hoverable` defaults to true for the main pred-vs-
+// reference diff (click/hover drives the attention panels via
+// activeTokenIndex, which indexes into the *main* result's tokens); the
+// fusion diff passes `hoverable: false` since its pred/ref indices are
+// into the L2R/R2L token lists, not `lastResult.tokens`, and wiring them
+// into setActiveToken would silently desync the attention panels.
+function renderDiffTokens(container, diff, predTokens, refTokens, topk, { hoverable = true } = {}) {
+  container.innerHTML = "";
   if (diff === null) {
     predTokens.forEach((tok, predIdx) => {
       const span = document.createElement("span");
       span.className = "tok tok-equal";
       span.textContent = tok;
-      makeHoverable(span, predIdx);
-      applyConfidenceTint(span, predIdx, topk);
-      diffBox.appendChild(span);
-      diffBox.appendChild(document.createTextNode(" "));
+      if (hoverable) {
+        makeHoverable(span, predIdx);
+        applyConfidenceTint(span, predIdx, topk);
+      }
+      container.appendChild(span);
+      container.appendChild(document.createTextNode(" "));
     });
-    updateActiveTokenHighlight();
+    if (hoverable) updateActiveTokenHighlight();
     return;
   }
   for (const [op, predIdx, refIdx] of diff) {
@@ -673,36 +749,42 @@ function renderDiffTokens(diff, predTokens, refTokens, topk) {
       const span = document.createElement("span");
       span.className = "tok tok-equal";
       span.textContent = predTokens[predIdx];
-      makeHoverable(span, predIdx);
-      applyConfidenceTint(span, predIdx, topk);
-      diffBox.appendChild(span);
+      if (hoverable) {
+        makeHoverable(span, predIdx);
+        applyConfidenceTint(span, predIdx, topk);
+      }
+      container.appendChild(span);
     } else if (op === "sub") {
       const oldSpan = document.createElement("span");
       oldSpan.className = "tok tok-sub";
       oldSpan.textContent = refTokens[refIdx];
-      diffBox.appendChild(oldSpan);
+      container.appendChild(oldSpan);
       const newSpan = document.createElement("span");
       newSpan.className = "tok tok-sub-new";
       newSpan.textContent = predTokens[predIdx];
-      makeHoverable(newSpan, predIdx);
-      applyConfidenceTint(newSpan, predIdx, topk);
-      diffBox.appendChild(newSpan);
+      if (hoverable) {
+        makeHoverable(newSpan, predIdx);
+        applyConfidenceTint(newSpan, predIdx, topk);
+      }
+      container.appendChild(newSpan);
     } else if (op === "ins") {
       const span = document.createElement("span");
       span.className = "tok tok-ins";
       span.textContent = predTokens[predIdx];
-      makeHoverable(span, predIdx);
-      applyConfidenceTint(span, predIdx, topk);
-      diffBox.appendChild(span);
+      if (hoverable) {
+        makeHoverable(span, predIdx);
+        applyConfidenceTint(span, predIdx, topk);
+      }
+      container.appendChild(span);
     } else if (op === "del") {
       const span = document.createElement("span");
       span.className = "tok tok-del";
       span.textContent = refTokens[refIdx];
-      diffBox.appendChild(span);
+      container.appendChild(span);
     }
-    diffBox.appendChild(document.createTextNode(" "));
+    container.appendChild(document.createTextNode(" "));
   }
-  updateActiveTokenHighlight();
+  if (hoverable) updateActiveTokenHighlight();
 }
 
 function updateActiveTokenHighlight() {
@@ -797,6 +879,32 @@ function renderAllHeadsGrid(fullTensorForToken, gridH, gridW, stride, imgW, imgH
   }
 }
 
+// The per-direction view the three attention/topk panels below render
+// from -- `lastResult.directions[activeDirection]` when a direction is
+// toggled and that key actually exists on this result, else `lastResult`
+// itself (the winning direction's own top-level fields, and the only
+// option for a non-bidirectional result, where `directions` is null).
+// Each of `renderCrossAttnOverlay`/`renderSelfAttnStrip`/
+// `renderTopkPanel` destructures its per-token fields (`tokens`,
+// `topk`, `cross_attn_full`, `self_attn_full`) from this instead of
+// `lastResult` directly -- those are the only three places in this file
+// that need to be direction-aware; grid/stride/image_size/layers/heads/
+// beam_width/bidirectional are shared across directions and still come
+// straight from `lastResult`.
+function currentView() {
+  if (!lastResult) return lastResult;
+  return (lastResult.directions && lastResult.directions[activeDirection]) ?? lastResult;
+}
+
+// A short "[R2L] "/"[L2R] " prefix for the three panels' labels, so a
+// toggled-away-from-winner view can't be misread as describing the
+// winning direction. Empty string when there's nothing to disambiguate
+// (this result has no `directions` at all, i.e. wasn't bidirectional).
+function directionTag() {
+  if (!lastResult || !lastResult.directions) return "";
+  return `[${activeDirection.toUpperCase()}] `;
+}
+
 function renderCrossAttnOverlay() {
   if (!lastResult || activeTokenIndex < 0) {
     overlayCanvas.hidden = true;
@@ -810,17 +918,26 @@ function renderCrossAttnOverlay() {
   }
   noActiveTokenHint.hidden = true;
 
-  const {
-    grid,
-    stride,
-    image_size: imageSize,
-    cross_attn_full: crossAttnFull,
-    tokens,
-    layers: numLayers,
-    heads: numHeads,
-  } = lastResult;
+  const { grid, stride, image_size: imageSize, layers: numLayers, heads: numHeads } = lastResult;
+  const { cross_attn_full: crossAttnFull, tokens } = currentView();
   const [gridH, gridW] = grid;
   const [imgH, imgW] = imageSize;
+
+  // The non-winning direction's sequence can be a different length than
+  // the winning one activeTokenIndex was set against (hovering the main
+  // diff row always indexes the winning direction's tokens) -- there's
+  // simply no attention to show for a position past this direction's own
+  // end, so say so instead of indexing off the end of crossAttnFull.
+  if (activeTokenIndex >= tokens.length) {
+    overlayCanvas.hidden = true;
+    allHeadsGrid.innerHTML = "";
+    noActiveTokenHint.hidden = false;
+    noActiveTokenHint.textContent =
+      `Token index ${activeTokenIndex} is past the end of the ${directionTag()} sequence (length ${tokens.length}).`;
+    crossAttnLabel.textContent = "";
+    return;
+  }
+
   const fullTensorForToken = crossAttnFull[activeTokenIndex]; // [layers][heads][H'][W']
 
   const gridLabel = `grid ${gridH}x${gridW}, stride ${stride}`;
@@ -828,13 +945,13 @@ function renderCrossAttnOverlay() {
   if (showAllHeadsCheckbox.checked) {
     overlayCanvas.hidden = true;
     renderAllHeadsGrid(fullTensorForToken, gridH, gridW, stride, imgW, imgH, numLayers, numHeads);
-    crossAttnLabel.textContent = `-- token ${activeTokenIndex}: "${tokens[activeTokenIndex]}" (all heads, last layer) -- ${gridLabel}`;
+    crossAttnLabel.textContent = `-- ${directionTag()}token ${activeTokenIndex}: "${tokens[activeTokenIndex]}" (all heads, last layer) -- ${gridLabel}`;
   } else {
     allHeadsGrid.innerHTML = "";
     overlayCanvas.hidden = false;
     const reducedGrid = reduceAttention(fullTensorForToken, layerSelect.value, headSelect.value);
     drawAttentionOverlay(overlayCanvas, overlayCanvasCtx, reducedGrid, gridH, gridW, stride, imgW, imgH);
-    crossAttnLabel.textContent = `-- token ${activeTokenIndex}: "${tokens[activeTokenIndex]}" (layer ${layerSelect.value}, head ${headSelect.value}) -- ${gridLabel}`;
+    crossAttnLabel.textContent = `-- ${directionTag()}token ${activeTokenIndex}: "${tokens[activeTokenIndex]}" (layer ${layerSelect.value}, head ${headSelect.value}) -- ${gridLabel}`;
   }
 }
 
@@ -849,9 +966,26 @@ function renderSelfAttnStrip() {
     selfAttnLabel.textContent = "";
     return;
   }
-  const { self_attn_full: selfAttnFull, tokens } = lastResult;
+  const { self_attn_full: selfAttnFull, tokens } = currentView();
+
+  // Same cross-direction length guard as renderCrossAttnOverlay above --
+  // activeTokenIndex comes from hovering the (winning-direction) main
+  // diff row, which can run past the end of a shorter non-winning
+  // sequence.
+  if (activeTokenIndex >= tokens.length) {
+    selfAttnLabel.textContent = `-- token ${activeTokenIndex} is past the end of the ${directionTag()}sequence (length ${tokens.length})`;
+    return;
+  }
+
   const weights = reduceAttention(selfAttnFull[activeTokenIndex], layerSelect.value, headSelect.value);
-  selfAttnLabel.textContent = `-- token ${activeTokenIndex}: "${tokens[activeTokenIndex]}" attending back over <sos> + tokens[0..${activeTokenIndex - 1}] (layer ${layerSelect.value}, head ${headSelect.value})`;
+  // NOTE: `tokens` here is already in whatever order this direction
+  // natively decoded in -- for "r2l" that's reverse reading order (index
+  // 0 is the <sos_r2l> start token, position 1 is the *rightmost* token
+  // of the expression, and so on leftward). Do NOT reverse this strip to
+  // reading order for display: the self_attn_full tensor's positions are
+  // in that same native decode order, so reversing just the labels would
+  // desync the strip from the attention weights it's showing.
+  selfAttnLabel.textContent = `-- ${directionTag()}token ${activeTokenIndex}: "${tokens[activeTokenIndex]}" attending back over <sos> + tokens[0..${activeTokenIndex - 1}] (layer ${layerSelect.value}, head ${headSelect.value})`;
 
   const maxVal = Math.max(...weights, 1e-9);
   for (let pos = 0; pos < weights.length; pos++) {
@@ -889,9 +1023,28 @@ function renderTopkPanel() {
     topkLabel.textContent = "";
     return;
   }
-  const { topk, tokens } = lastResult;
+  const { beam_width: beamWidth, bidirectional } = lastResult;
+  const { topk, tokens } = currentView();
+
+  // Same cross-direction length guard as the other two panels.
+  if (activeTokenIndex >= tokens.length) {
+    topkLabel.textContent = `-- token ${activeTokenIndex} is past the end of the ${directionTag()}sequence (length ${tokens.length})`;
+    return;
+  }
+
   const candidates = topk[activeTokenIndex];
-  topkLabel.textContent = `-- token ${activeTokenIndex}: "${tokens[activeTokenIndex]}" top-${candidates.length} candidates`;
+  // Caveat per inspect.py's module docstring ("LOAD-BEARING LIMITATION"):
+  // topk only equals the real decode-time search distribution for plain
+  // greedy decoding. For beam_width > 1 or bidirectional, this panel is a
+  // teacher-forced replay of the already-chosen winning sequence -- the
+  // winning sequence can contain a token that was never the step's top
+  // candidate, because beam/fusion compare whole-sequence scores, not
+  // per-step argmax.
+  const caveat =
+    beamWidth > 1 || bidirectional
+      ? " -- teacher-forced replay of the winning sequence, NOT the actual search distribution"
+      : "";
+  topkLabel.textContent = `-- ${directionTag()}token ${activeTokenIndex}: "${tokens[activeTokenIndex]}" top-${candidates.length} candidates${caveat}`;
 
   candidates.forEach((cand, i) => {
     const row = document.createElement("div");
@@ -923,6 +1076,182 @@ function renderTopkPanel() {
 
     topkPanel.appendChild(row);
   });
+}
+
+// Renders lastResult.nbest -- the full beam, one row per final candidate,
+// already sorted by score descending (rank 0 is what inspect_image/
+// generate_beam actually picked as the decode). Hidden entirely at
+// beam_width == 1 or when nbest is absent/null, same convention
+// #variation-panel uses for "irrelevant right now" -- a single-candidate
+// "n-best" list would just be the prediction box again.
+//
+// The payoff this panel exists for: a row whose tokens exactly match
+// reference_tokens is marked "oracle" (the correct answer was *in* the
+// beam), and when that row isn't rank 0, both badges land on different
+// rows -- visually obvious that the right answer was found and then lost
+// to reranking. See the plan doc's measured xfer2_pre_plain_s0 numbers
+// (13/50 in-beam vs 8/50 top-1) for why this is worth showing at all.
+function renderNbestPanel() {
+  nbestList.innerHTML = "";
+  const nbest = lastResult && lastResult.nbest;
+  if (!nbest || nbest.length === 0) {
+    nbestPanel.hidden = true;
+    return;
+  }
+  nbestPanel.hidden = false;
+
+  const referenceTokens = lastResult.reference_tokens;
+
+  nbest.forEach((cand, rank) => {
+    const row = document.createElement("div");
+    const isWinner = rank === 0;
+    const isReference = referenceTokens !== null && referenceTokens !== undefined &&
+      cand.tokens.length === referenceTokens.length &&
+      cand.tokens.every((tok, i) => tok === referenceTokens[i]);
+    row.className =
+      "nbest-row" +
+      (isWinner ? " nbest-row-winner" : "") +
+      (isReference ? " nbest-row-reference" : "");
+
+    const rankLabel = document.createElement("span");
+    rankLabel.className = "nbest-rank";
+    rankLabel.textContent = String(rank);
+    row.appendChild(rankLabel);
+
+    const typesetBox = document.createElement("div");
+    typesetBox.className = "nbest-typeset";
+    row.appendChild(typesetBox);
+    // renderTypeset owns success/failure rendering into this container --
+    // same helper the main prediction/reference boxes use, so a malformed
+    // candidate degrades the same way they do rather than breaking the panel.
+    renderTypeset(typesetBox, cand.latex);
+
+    if (isWinner) {
+      const badge = document.createElement("span");
+      badge.className = "nbest-badge nbest-badge-winner";
+      badge.textContent = "winner";
+      typesetBox.appendChild(badge);
+    }
+    if (isReference) {
+      const badge = document.createElement("span");
+      badge.className = "nbest-badge nbest-badge-reference";
+      badge.textContent = isWinner ? "= reference" : "= reference (not chosen)";
+      typesetBox.appendChild(badge);
+    }
+
+    const scores = document.createElement("span");
+    scores.className = "nbest-scores";
+    scores.textContent = `logp ${cand.logprob.toFixed(3)} / norm ${cand.logprob_norm.toFixed(3)}`;
+    row.appendChild(scores);
+
+    nbestList.appendChild(row);
+  });
+}
+
+// Renders lastResult.fusion -- the L2R/R2L fusion detail behind a
+// bidirectional decode (null/absent whenever bidirectional=False, in
+// which case there is nothing to fuse and the whole panel hides, same
+// "irrelevant right now" convention #nbest-panel and #variation-panel
+// use). One row per direction, the winner highlighted the same way
+// #nbest-panel highlights rank 0; a one-line margin readout; a winning-
+// token strip with agreement shading (see renderFusionAgreementStrip);
+// and the raw L2R-vs-R2L diff, rendered through the *same* renderDiffTokens
+// the pred-vs-reference diff above uses (hoverable: false -- see that
+// function's docstring for why).
+function renderFusionPanel() {
+  fusionRows.innerHTML = "";
+  fusionMargin.textContent = "";
+  fusionWinnerStrip.innerHTML = "";
+  fusionDiffBox.innerHTML = "";
+
+  const fusion = lastResult && lastResult.fusion;
+  if (!fusion) {
+    fusionPanel.hidden = true;
+    return;
+  }
+  fusionPanel.hidden = false;
+
+  for (const direction of ["l2r", "r2l"]) {
+    const entry = fusion[direction];
+    const isWinner = fusion.winner === direction;
+
+    const row = document.createElement("div");
+    row.className = "fusion-row" + (isWinner ? " fusion-row-winner" : "");
+
+    const label = document.createElement("span");
+    label.className = "fusion-row-label";
+    label.textContent = direction.toUpperCase();
+    row.appendChild(label);
+
+    const typesetBox = document.createElement("div");
+    typesetBox.className = "fusion-row-typeset";
+    row.appendChild(typesetBox);
+    renderTypeset(typesetBox, entry.latex);
+
+    if (isWinner) {
+      const badge = document.createElement("span");
+      badge.className = "fusion-badge-winner";
+      badge.textContent = "winner";
+      typesetBox.appendChild(badge);
+    }
+
+    const scores = document.createElement("span");
+    scores.className = "fusion-row-scores";
+    scores.textContent =
+      `logp ${entry.logprob.toFixed(3)} / len ${entry.length} / ` +
+      `norm ${entry.logprob_norm.toFixed(3)}`;
+    row.appendChild(scores);
+
+    fusionRows.appendChild(row);
+  }
+
+  const loser = fusion.winner === "l2r" ? "r2l" : "l2r";
+  fusionMargin.textContent =
+    `${fusion.winner.toUpperCase()} wins by ${fusion.margin.toFixed(3)} ` +
+    `(length-normalized log-likelihood) over ${loser.toUpperCase()}.`;
+
+  renderFusionAgreementStrip(fusion);
+  renderDiffTokens(fusionDiffBox, fusion.diff, fusion.l2r.tokens, fusion.r2l.tokens, null, {
+    hoverable: false,
+  });
+}
+
+// The winning direction's own token strip, shaded by whether the *other*
+// (losing) direction corroborated each token -- not by naive same-index
+// comparison (L2R and R2L can and do differ in length), but by walking
+// `fusion.diff`, the same align_tokens(l2r.tokens, r2l.tokens) alignment
+// app.py also uses for the L2R-vs-R2L diff below. `fusion.diff`'s ops are
+// always relative to L2R-as-"pred"/R2L-as-"ref", regardless of which
+// direction actually won the fusion:
+//   - if L2R won, its own tokens are the ones with a `pred_idx` ("equal"
+//     and "sub" ops) or are an "ins" (R2L has nothing aligned there at
+//     all) -- "equal" is corroborated, "sub"/"ins" are not.
+//   - if R2L won, symmetrically: its tokens carry a `ref_idx` ("equal" and
+//     "sub") or are a "del" (L2R has nothing there) -- same equal/not-equal
+//     split, just read off the other side of each op.
+function renderFusionAgreementStrip(fusion) {
+  fusionWinnerStrip.innerHTML = "";
+  const winnerIsL2r = fusion.winner === "l2r";
+  const winnerTokens = fusion[fusion.winner].tokens;
+
+  for (const [op, predIdx, refIdx] of fusion.diff) {
+    const idx = winnerIsL2r ? predIdx : refIdx;
+    // Ops that belong to the *other* direction only (a "del" when L2R
+    // won, an "ins" when R2L won) don't touch the winner's own strip at
+    // all -- skip them rather than rendering a token that isn't the
+    // winner's.
+    if (idx === null || idx === undefined) continue;
+    const agrees = op === "equal";
+
+    const span = document.createElement("span");
+    span.className = "tok " + (agrees ? "fusion-tok-agree" : "fusion-tok-disagree");
+    span.textContent = winnerTokens[idx];
+    span.title = agrees
+      ? "the other direction agreed on this token at the aligned position"
+      : "the other direction disagreed (or had nothing aligned) here";
+    fusionWinnerStrip.appendChild(span);
+    fusionWinnerStrip.appendChild(document.createTextNode(" "));
+  }
 }
 
 // Attempts to typeset `latexStr` (the space-joined token string already
@@ -983,6 +1312,8 @@ async function runInference() {
   diffBox.innerHTML = "";
   lastResult = null;
   activeTokenIndex = -1;
+  activeDirection = null;
+  directionToggleContainer.hidden = true;
   updateVocabWarning(null);
   preprocessedImage.hidden = true;
   overlayCanvas.hidden = true;
@@ -990,6 +1321,8 @@ async function runInference() {
   showAllHeadsCheckbox.checked = false;
   renderSelfAttnStrip();
   renderTopkPanel();
+  renderNbestPanel();
+  renderFusionPanel();
 
   runButton.disabled = true;
   try {
@@ -1010,6 +1343,12 @@ async function runInference() {
         requestBody.seed = Number(variationSeedInput.value) || 0;
       }
     }
+    // Always sent, in both draw and sample-picker mode: the server clamps/
+    // coerces beam_width defensively (see app.py's _coerce_beam_width) and
+    // falls back to this checkpoint's own decode_defaults when either is
+    // omitted, so a stale/garbage client value degrades rather than 500s.
+    requestBody.beam_width = Number(beamWidthInput.value) || 5;
+    requestBody.bidirectional = bidirectionalCheckbox.checked;
     const res = await fetch("/api/infer", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1025,9 +1364,25 @@ async function runInference() {
     updateVocabWarning(body);
     populateReductionControls(body.layers, body.heads);
 
+    // Direction toggle: only shown when this result actually carries
+    // `directions` (bidirectional=True). Always reset to the winning
+    // direction on a fresh run -- never carried over from whatever was
+    // toggled on a previous result, which could be a stale direction key
+    // that doesn't even exist on this one.
+    if (body.directions) {
+      directionToggleContainer.hidden = false;
+      activeDirection = body.fusion.winner;
+      directionSelect.value = activeDirection;
+    } else {
+      directionToggleContainer.hidden = true;
+      activeDirection = null;
+    }
+
     predLatexBox.textContent = body.latex;
     renderTypeset(predTypesetBox, body.latex);
-    renderDiffTokens(body.diff, body.tokens, body.reference_tokens, body.topk);
+    renderDiffTokens(diffBox, body.diff, body.tokens, body.reference_tokens, body.topk);
+    renderNbestPanel();
+    renderFusionPanel();
 
     if (body.reference === null) {
       refLatexBox.textContent = "(no ground truth -- freehand input)";
@@ -1054,7 +1409,11 @@ async function runInference() {
   }
 }
 
-checkpointSelect.addEventListener("change", updateRunButtonState);
+checkpointSelect.addEventListener("change", () => {
+  applyCheckpointDecodeDefaults();
+  updateRunButtonState();
+});
+bidirectionalCheckbox.addEventListener("change", updateBidirectionalWarning);
 sampleSelect.addEventListener("change", () => {
   updateSampleImage();
   scheduleVariationPreviewUpdate();
@@ -1131,6 +1490,17 @@ headSelect.addEventListener("change", () => {
   renderSelfAttnStrip();
 });
 showAllHeadsCheckbox.addEventListener("change", renderCrossAttnOverlay);
+
+// Direction toggle: re-renders all three attention/topk panels from the
+// already-fetched `lastResult.directions[activeDirection]` -- no network
+// call, exactly the same instant-re-render contract the layer/head
+// selects above have.
+directionSelect.addEventListener("change", () => {
+  activeDirection = directionSelect.value;
+  renderCrossAttnOverlay();
+  renderSelfAttnStrip();
+  renderTopkPanel();
+});
 
 loadCheckpoints().catch((err) => showError(String(err)));
 loadVariationSpec().catch((err) => showError(String(err)));

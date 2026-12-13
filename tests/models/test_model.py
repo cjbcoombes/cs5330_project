@@ -246,6 +246,32 @@ def test_generate_beam_width_3_shape():
     assert (out[:, 0] == SOS).all()
 
 
+def test_beam_candidates_returns_k_rows_sorted_descending():
+    model = mvp(max_seq_len=6).eval()
+    images = torch.randn(2, 1, IMG_H, IMG_W)
+
+    seqs, scores = model.beam_candidates(images, None, SOS, EOS, beam_width=3)
+
+    assert seqs.shape[:2] == (2, 3)
+    assert scores.shape == (2, 3)
+    # Non-increasing along the K axis, per row.
+    assert (scores[:, :-1] >= scores[:, 1:]).all()
+
+
+def test_beam_candidates_rank_0_matches_generate_beam():
+    """Row 0 of beam_candidates' sorted output is exactly what generate_beam
+    (and hence generate()) picks as the single winner for the same inputs --
+    both ultimately come from the same _beam_search call, just collapsed
+    differently (argmax vs. a full descending sort)."""
+    model = mvp(max_seq_len=6).eval()
+    images = torch.randn(2, 1, IMG_H, IMG_W)
+
+    winner = model.generate_beam(images, None, SOS, EOS, beam_width=3)
+    seqs, _ = model.beam_candidates(images, None, SOS, EOS, beam_width=3)
+
+    assert torch.equal(winner, seqs[:, 0])
+
+
 class _ScriptedDecoder(torch.nn.Module):
     """Stands in for TransformerDecoder with hand-picked logits, so a beam
     search test can control exactly which continuation looks good at each
@@ -354,6 +380,80 @@ def test_generate_bidirectional_fuses_in_the_higher_scoring_direction():
 
     assert out[0, 0].item() == SOS_
     assert out[0, 1].item() == D
+
+
+def test_generate_bidirectional_seq_matches_generate():
+    """generate(..., bidirectional=True) is now a thin delegate to
+    generate_bidirectional -- their returned sequences must be bit-
+    identical for the same inputs, which is the whole point of the
+    refactor leaving generate()'s observable behavior unchanged."""
+    PAD_, SOS_, EOS_, SOS_R2L_, C, D = 0, 1, 2, 3, 4, 5
+    decoder = _DirectionalScriptedDecoder(
+        vocab_size=6,
+        step1_l2r=torch.tensor([-10.0, -10.0, -10.0, -10.0, 0.1, -10.0]),
+        step1_r2l=torch.tensor([-10.0, -10.0, -10.0, -10.0, -10.0, 5.0]),
+        step2=torch.tensor([-10.0, -10.0, 5.0, -10.0, -10.0, -10.0]),
+        sos_id=SOS_,
+        sos_r2l_id=SOS_R2L_,
+    )
+    model = mvp(max_seq_len=5).eval()
+    model.decoder = decoder
+    images = torch.randn(1, 1, IMG_H, IMG_W)
+
+    via_generate = model.generate(
+        images, None, SOS_, EOS_, bidirectional=True, sos_r2l_id=SOS_R2L_, beam_width=3
+    )
+    detail = model.generate_bidirectional(
+        images, None, SOS_, EOS_, SOS_R2L_, beam_width=3
+    )
+
+    assert torch.equal(via_generate, detail["seq"])
+
+
+def test_generate_bidirectional_detail_reports_the_losing_direction_too():
+    """The whole point of generate_bidirectional over generate(): both
+    directions' own sequence/score/length survive, not just the winner."""
+    PAD_, SOS_, EOS_, SOS_R2L_, C, D = 0, 1, 2, 3, 4, 5
+    decoder = _DirectionalScriptedDecoder(
+        vocab_size=6,
+        step1_l2r=torch.tensor([-10.0, -10.0, -10.0, -10.0, 0.1, -10.0]),  # weak C
+        step1_r2l=torch.tensor([-10.0, -10.0, -10.0, -10.0, -10.0, 5.0]),  # confident D
+        step2=torch.tensor([-10.0, -10.0, 5.0, -10.0, -10.0, -10.0]),
+        sos_id=SOS_,
+        sos_r2l_id=SOS_R2L_,
+    )
+    model = mvp(max_seq_len=5).eval()
+    model.decoder = decoder
+    images = torch.randn(1, 1, IMG_H, IMG_W)
+
+    detail = model.generate_bidirectional(images, None, SOS_, EOS_, SOS_R2L_)
+
+    assert set(detail.keys()) == {
+        "seq",
+        "l2r_seq",
+        "l2r_score",
+        "l2r_len",
+        "r2l_seq_reversed",
+        "r2l_score",
+        "r2l_len",
+        "use_r2l",
+    }
+    # R2L wins (its step-1 confidence is higher), per the scripted decoder.
+    assert bool(detail["use_r2l"][0].item())
+    assert detail["seq"][0, 1].item() == D
+    # The losing L2R hypothesis is still reported, with token C.
+    assert detail["l2r_seq"][0, 1].item() == C
+    # Normalized scores are consistent with model._length_to_eos.
+    from hmer_latex.models.model import _length_to_eos
+
+    torch.testing.assert_close(detail["l2r_len"], _length_to_eos(detail["l2r_seq"], EOS_))
+    torch.testing.assert_close(
+        detail["r2l_len"], _length_to_eos(detail["r2l_seq_reversed"], EOS_)
+    )
+    # The fused winner, score-wise, really is the higher-normalized one.
+    l2r_norm = (detail["l2r_score"] / detail["l2r_len"])[0].item()
+    r2l_norm = (detail["r2l_score"] / detail["r2l_len"])[0].item()
+    assert r2l_norm > l2r_norm
 
 
 # --- variable-size images: padding must not leak between batch members ---

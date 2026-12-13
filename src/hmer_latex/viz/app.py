@@ -26,6 +26,7 @@ from hmer_latex.data.variations import (
     render_variant,
     sample_values,
 )
+from hmer_latex.data.vocab import SOS_R2L
 from hmer_latex.inspect import inspect_image, prepare_image, reduce_attention
 from hmer_latex.metrics import align_tokens
 
@@ -41,6 +42,61 @@ def _rounded_nested_list(tensor: torch.Tensor, decimals: int = 4) -> list:
     attention field in the /api/infer response (reduced and full alike), so
     rounding behavior can't drift between them."""
     return np.round(tensor.detach().cpu().numpy(), decimals).tolist()
+
+
+def _direction_attention_json(tokens: list[str], topk: list[list[dict]], self_attn: torch.Tensor, cross_attn: torch.Tensor) -> dict:
+    """The six per-token fields `/api/infer` reports for one decode
+    direction: `tokens`, `topk`, `cross_attn`, `self_attn`,
+    `cross_attn_full`, `self_attn_full`. Shared by the top-level response
+    fields and each entry of `directions` (Slice 7) so the rounding/
+    slicing/reduction convention -- and the offset convention documented
+    at the original call site below -- can't drift between the winning
+    direction (top level) and either direction's `directions` entry.
+
+    `tokens`/`topk`/`self_attn`/`cross_attn` follow `InspectionResult`'s
+    own convention: `tokens[0]` is the leading <sos>, so `topk`/`self_attn`/
+    `cross_attn` all have one more entry along their token axis than the
+    predicted-tokens list this returns.
+    """
+    pred_tokens = tokens[1:]
+    num_layers = self_attn.shape[0]
+    last_layer = num_layers - 1
+
+    # Default reduction: last decoder layer (most interpretable alignment
+    # signal; averaging over layers blends qualitatively different
+    # behaviors), mean over heads. See the offset-convention comment at
+    # the original (now top-level) call site for why cross_attn[i]/
+    # self_attn[i]/topk[i] all describe the same decoder position i.
+    cross_attn_reduced = reduce_attention(cross_attn, layer=last_layer, head="mean")  # (T, H', W')
+    self_attn_reduced = reduce_attention(self_attn, layer=last_layer, head="mean")  # (T, T)
+
+    cross_attn_json = [
+        [[round(v, 4) for v in row] for row in cell.tolist()] for cell in cross_attn_reduced[: len(pred_tokens)]
+    ]
+    self_attn_json = [
+        [round(v, 4) for v in self_attn_reduced[i, : i + 1].tolist()] for i in range(len(pred_tokens))
+    ]
+
+    cross_attn_full_json = [
+        _rounded_nested_list(cross_attn[:, :, i, :, :]) for i in range(len(pred_tokens))
+    ]
+    self_attn_full_json = [
+        _rounded_nested_list(self_attn[:, :, i, : i + 1]) for i in range(len(pred_tokens))
+    ]
+
+    topk_json = [
+        [{"token": c["token"], "id": c["id"], "prob": round(c["prob"], 4)} for c in candidates]
+        for candidates in topk[: len(pred_tokens)]
+    ]
+
+    return {
+        "tokens": pred_tokens,
+        "topk": topk_json,
+        "cross_attn": cross_attn_json,
+        "self_attn": self_attn_json,
+        "cross_attn_full": cross_attn_full_json,
+        "self_attn_full": self_attn_full_json,
+    }
 
 
 def _png_data_url(pil_image: Image.Image) -> str:
@@ -115,6 +171,26 @@ def _coerce_seed(raw: object, default: int = 0) -> int:
     if value < 0:
         return default
     return value
+
+
+def _coerce_beam_width(raw: object, default: int) -> int:
+    """Best-effort int(raw), clamped to `[1, 10]`, falling back to
+    `default` for anything that doesn't degrade cleanly -- a sibling of
+    `_coerce_seed` with the same contract (garbage from a browser's JSON
+    body must degrade, never raise or 500). 10 is the UI's advertised max
+    beam width (see registry.py's `_DEFAULT_BEAM_WIDTH` comment for why 5
+    is the default); clamping here, not just in the frontend, means a
+    hand-crafted request can't force an arbitrarily expensive beam search.
+    """
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    if value < 1:
+        return default
+    return min(value, 10)
 
 
 # KNOB_SPEC name -> the VariationConfig field it reads for /api/variation_spec's
@@ -309,6 +385,8 @@ def create_app(
         raw_strokes = body.get("strokes")
         variation = body.get("variation") or None
         seed = body.get("seed")
+        raw_beam_width = body.get("beam_width")
+        raw_bidirectional = body.get("bidirectional")
         if not checkpoint_id:
             raise ApiError("'checkpoint_id' is required", 400)
         if sample_id and raw_strokes is not None:
@@ -338,15 +416,39 @@ def create_app(
             reference_tokens = None
 
         try:
+            decode_defaults = registry.decode_defaults(checkpoint_id)
             model, vocab, _device, load_info = registry.get_model(checkpoint_id)
         except KeyError as e:
             raise ApiError(str(e), 404) from e
         except RuntimeError as e:
             raise ApiError(str(e), 400) from e
 
+        # beam_width/bidirectional: an explicit request value is coerced
+        # defensively (see _coerce_beam_width); an omitted one falls back
+        # to this checkpoint's own decode_defaults (beam_width=5,
+        # bidirectional read from its stored train config -- never the run
+        # name, see registry.decode_defaults's docstring).
+        beam_width = _coerce_beam_width(raw_beam_width, decode_defaults["beam_width"])
+        bidirectional = bool(raw_bidirectional) if raw_bidirectional is not None else decode_defaults["bidirectional"]
+        sos_r2l_id = vocab.stoi.get(SOS_R2L)
+        if bidirectional and sos_r2l_id is None:
+            raise ApiError(
+                f"checkpoint {checkpoint_id!r} has no {SOS_R2L!r} token in its vocab -- "
+                "it cannot decode bidirectionally",
+                400,
+            )
+
         image_tensor = prepare_image(image)
         with registry.inference_lock:
-            result = inspect_image(model, vocab, image_tensor, top_k=5)
+            result = inspect_image(
+                model,
+                vocab,
+                image_tensor,
+                beam_width=beam_width,
+                bidirectional=bidirectional,
+                sos_r2l_id=sos_r2l_id,
+                top_k=5,
+            )
 
         # Drop the leading <sos> that inspect_image keeps for position
         # bookkeeping -- it's not part of the predicted expression and
@@ -364,13 +466,6 @@ def create_app(
             diff_json = None
 
         num_layers = result.self_attn.shape[0]
-        last_layer = num_layers - 1
-
-        # Default reduction: last decoder layer (most interpretable
-        # alignment signal; averaging over layers blends qualitatively
-        # different behaviors -- see plan notes), mean over heads.
-        cross_attn_reduced = reduce_attention(result.cross_attn, layer=last_layer, head="mean")  # (T, H', W')
-        self_attn_reduced = reduce_attention(result.self_attn, layer=last_layer, head="mean")  # (T, T)
 
         # Offset convention (see inspect.py's topk docstring for the
         # underlying decoder-position bookkeeping this mirrors): both
@@ -383,46 +478,97 @@ def create_app(
         # single hovered token answers "why was this token predicted" for
         # both the image overlay and the back-reference over prior tokens,
         # with no extra offset for the frontend to track.
-        cross_attn_json = [
-            [[round(v, 4) for v in row] for row in cell.tolist()] for cell in cross_attn_reduced[: len(pred_tokens)]
-        ]
-        self_attn_json = [
-            [round(v, 4) for v in self_attn_reduced[i, : i + 1].tolist()] for i in range(len(pred_tokens))
-        ]
-
-        # Full (non-reduced) attention, for client-side layer/head
-        # drill-down with no extra network round trips. Same per-token
-        # indexing as cross_attn_json/self_attn_json above -- index i into
-        # `result.cross_attn`/`result.self_attn`'s T axis is the same
-        # full-sequence decoder position used there (and by topk below),
-        # just keeping the (layer, head) axes instead of reducing them.
         #
-        # cross_attn_full[i]: (L, nhead, H', W')
-        # self_attn_full[i]: (L, nhead, i + 1)
-        cross_attn_full_json = [
-            _rounded_nested_list(result.cross_attn[:, :, i, :, :]) for i in range(len(pred_tokens))
-        ]
-        self_attn_full_json = [
-            _rounded_nested_list(result.self_attn[:, :, i, : i + 1]) for i in range(len(pred_tokens))
-        ]
-
-        # topk[i]: alternative candidates for the same decoder position as
-        # cross_attn[i]/self_attn[i] above -- i.e. topk[i][0] is always
-        # pred_tokens[i] itself for greedy decoding (see inspect.py's
-        # topk docstring and test_inspect.py's rank-0 invariant test).
-        # result.topk has one extra trailing entry (the continuation past
-        # the last predicted token, typically eos) that has no
-        # corresponding pred_tokens index -- drop it here.
-        topk_json = [
-            [{"token": c["token"], "id": c["id"], "prob": round(c["prob"], 4)} for c in candidates]
-            for candidates in result.topk[: len(pred_tokens)]
-        ]
+        # topk[i] has one extra trailing entry (the continuation past the
+        # last predicted token, typically eos) that has no corresponding
+        # pred_tokens index -- _direction_attention_json drops it (same as
+        # cross_attn_full[i]: (L, nhead, H', W'); self_attn_full[i]:
+        # (L, nhead, i + 1)).
+        #
+        # Computed via _direction_attention_json so this top-level
+        # (winning-direction) computation and each `directions` entry
+        # below share one rounding/slicing/reduction implementation --
+        # see that helper's docstring.
+        winner_attn_json = _direction_attention_json(
+            result.tokens, result.topk, result.self_attn, result.cross_attn
+        )
+        cross_attn_json = winner_attn_json["cross_attn"]
+        self_attn_json = winner_attn_json["self_attn"]
+        cross_attn_full_json = winner_attn_json["cross_attn_full"]
+        self_attn_full_json = winner_attn_json["self_attn_full"]
+        topk_json = winner_attn_json["topk"]
 
         # The checkpoint's encoder name (e.g. "densenet" vs "row_lstm") comes
         # from the scanned metadata rather than a second model load --
         # `.get()` so this degrades gracefully if the metadata predates the
         # "encoder" key (e.g. a pre-contract eval.py).
         encoder = registry.metadata(checkpoint_id).get("encoder")
+
+        # nbest is None at beam_width == 1 (inspect_image only populates it
+        # for beam_width > 1); jsonify emits that as JSON null, which the
+        # frontend treats the same as an absent key.
+        nbest_json = (
+            None
+            if result.nbest is None
+            else [
+                {
+                    "tokens": cand["tokens"],
+                    "latex": cand["latex"],
+                    "logprob": round(cand["logprob"], 4),
+                    "logprob_norm": round(cand["logprob_norm"], 4),
+                }
+                for cand in result.nbest
+            ]
+        )
+
+        # fusion is None/null whenever bidirectional=False (inspect_image
+        # only populates result.fusion for a bidirectional decode). The
+        # inter-direction diff is computed with the exact same
+        # align_tokens() the pred-vs-reference diff above uses -- always
+        # L2R as "pred" and R2L as "ref", regardless of which one actually
+        # won the fusion, so the diff's pred_idx/ref_idx convention is
+        # stable across samples. The frontend derives its agreement shading
+        # on the winning token strip from this same diff rather than a
+        # second alignment.
+        fusion_json = None
+        if result.fusion is not None:
+            fusion = result.fusion
+            fusion_diff = align_tokens(fusion["l2r"]["tokens"], fusion["r2l"]["tokens"])
+
+            def _direction_json(direction: dict) -> dict:
+                return {
+                    "tokens": direction["tokens"],
+                    "latex": direction["latex"],
+                    "logprob": round(direction["logprob"], 4),
+                    "length": direction["length"],
+                    "logprob_norm": round(direction["logprob_norm"], 4),
+                }
+
+            fusion_json = {
+                "winner": fusion["winner"],
+                "margin": round(fusion["margin"], 4),
+                "l2r": _direction_json(fusion["l2r"]),
+                "r2l": _direction_json(fusion["r2l"]),
+                "diff": [[op, pred_idx, ref_idx] for op, pred_idx, ref_idx in fusion_diff],
+            }
+
+        # directions is None/null whenever bidirectional=False
+        # (inspect_image only populates result.directions for a
+        # bidirectional decode, see its docstring). Each of "l2r"/"r2l"
+        # carries the same six per-token fields the top level does, via
+        # the same _direction_attention_json helper -- the winning
+        # direction's entry is therefore computed from the exact same
+        # InspectionResult tensors as the top-level fields above (just
+        # run through the helper a second time), so it can never
+        # numerically disagree with them.
+        directions_json = None
+        if result.directions is not None:
+            directions_json = {
+                key: _direction_attention_json(
+                    payload["tokens"], payload["topk"], payload["self_attn"], payload["cross_attn"]
+                )
+                for key, payload in result.directions.items()
+            }
 
         return jsonify(
             {
@@ -448,10 +594,14 @@ def create_app(
                 # may no longer have (e.g. after a Reroll).
                 "variation": variation,
                 "seed": _coerce_seed(seed) if variation else None,
+                "beam_width": beam_width,
+                "bidirectional": bidirectional,
+                "nbest": nbest_json,
+                "fusion": fusion_json,
+                "directions": directions_json,
                 "encoder": encoder,
                 "vocab_mismatch": load_info.vocab_mismatch,
                 "vocab_mismatch_message": load_info.vocab_mismatch_message,
-                "reconstructed_vocab": load_info.reconstructed_vocab,
                 "vocab_size": load_info.vocab_size,
             }
         )

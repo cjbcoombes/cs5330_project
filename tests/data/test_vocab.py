@@ -211,16 +211,35 @@ def test_sos_r2l_is_a_fixed_fifth_special_token():
     assert [vocab.stoi[t] for t in (PAD, SOS, EOS, UNK, SOS_R2L)] == [0, 1, 2, 3, 4]
 
 
-def test_load_picks_up_sos_r2l_on_an_old_saved_vocab(tmp_path: Path):
-    """A vocab.json saved before SOS_R2L existed only lists the original
-    four specials; Vocab.load must still produce a usable SOS_R2L id rather
-    than erroring or silently omitting it."""
-    old_itos = [PAD, SOS, EOS, UNK, "a", "b"]
-    path = tmp_path / "vocab.json"
+def test_load_trusts_a_file_with_specials_verbatim(tmp_path: Path):
+    """A file whose list already contains specials (the normal case -- every
+    file this codebase writes via Vocab.save round-trips this way) must load
+    exactly as stored, with no re-prepending. In particular, a 138-entry
+    pre-SOS_R2L file (four specials, no `<sos_r2l>`) must stay 138 tokens,
+    not grow to 139 by having `<sos_r2l>` reinserted."""
+    real_tokens = [f"tok{i}" for i in range(134)]
+    old_itos = [PAD, SOS, EOS, UNK, *real_tokens]
+    path = tmp_path / "vocab_pre_bttr.json"
     path.write_text(json.dumps(old_itos))
+
+    vocab = Vocab.load(path)
+
+    assert len(vocab) == len(old_itos) == 138
+    assert vocab.itos == old_itos
+    assert vocab.itos[4] == real_tokens[0]
+    assert SOS_R2L not in vocab.stoi
+
+
+def test_load_prepends_specials_when_file_has_none(tmp_path: Path):
+    """A file with no specials at all (the genuinely pre-specials case -- a
+    bare sorted symbol list, e.g. straight from build_from_labels before
+    specials existed) still gets today's specials prepended."""
+    bare_tokens = ["a", "b"]
+    path = tmp_path / "vocab.json"
+    path.write_text(json.dumps(bare_tokens))
 
     vocab = Vocab.load(path)
 
     assert SOS_R2L in vocab.stoi
     assert vocab.itos[:5] == [PAD, SOS, EOS, UNK, SOS_R2L]
-    assert vocab.itos[5:] == ["a", "b"]
+    assert vocab.itos[5:] == bare_tokens

@@ -14,14 +14,16 @@ import json
 from dataclasses import asdict
 
 import numpy as np
+import pytest
 import torch
 from PIL import Image
 
 from hmer_latex.config import ExperimentConfig
 from hmer_latex.data.variations import KNOB_SPEC, LEVELS
-from hmer_latex.data.vocab import Vocab
+from hmer_latex.data.vocab import EOS, PAD, SOS, UNK, Vocab
 from hmer_latex.eval import build_model
 from hmer_latex.viz.app import create_app
+from hmer_latex.viz.registry import ModelRegistry
 
 V = 24
 
@@ -157,6 +159,20 @@ def _vocab_path(tmp_path):
     path = tmp_path / "vocab.json"
     vocab.save(path)
     return path
+
+
+def _vocab_without_sos_r2l(tmp_path, filename="vocab_no_r2l.json"):
+    """A vocab file genuinely missing `<sos_r2l>` -- unlike `_vocab_path`'s
+    `Vocab(...)`, which always has it (SPECIAL_TOKENS always includes it
+    today), this builds the itos list by hand via `Vocab._from_itos` and
+    saves+reloads it so `Vocab.load`'s verbatim path (it still contains
+    other specials) keeps it absent. Models like `row_lstm_run1` -- whose
+    on-disk vocab predates `<sos_r2l>` -- are instances of exactly this."""
+    itos = [PAD, SOS, EOS, UNK] + [chr(ord("a") + i) for i in range(V - 4)]
+    vocab = Vocab._from_itos(itos)
+    path = tmp_path / filename
+    vocab.save(path)
+    return Vocab.load(path), path
 
 
 def _build_app(tmp_path, vocab_path, include_unavailable: bool = False):
@@ -531,9 +547,19 @@ def test_infer_includes_full_attention_and_topk_consistent_with_reduced(tmp_path
     app = _build_app(tmp_path, _vocab_path(tmp_path))
     client = app.test_client()
 
+    # Explicit beam_width=1 (greedy): the rank-0 invariant asserted below
+    # (candidates[0] == the chosen token) only holds for greedy decoding --
+    # see inspect.py's module docstring. The default beam_width is now 5
+    # (registry.decode_defaults), so this must be pinned explicitly rather
+    # than relying on an omitted field.
     res = client.post(
         "/api/infer",
-        json={"checkpoint_id": "good_run:best", "source": "crohme_like", "sample_id": "img_0.png"},
+        json={
+            "checkpoint_id": "good_run:best",
+            "source": "crohme_like",
+            "sample_id": "img_0.png",
+            "beam_width": 1,
+        },
     )
     body = res.get_json()
 
@@ -739,11 +765,9 @@ def test_infer_includes_vocab_and_encoder_fields(tmp_path):
     # relevant"), so the frontend can rely on them unconditionally.
     assert "vocab_mismatch" in body
     assert "vocab_mismatch_message" in body
-    assert "reconstructed_vocab" in body
     assert "vocab_size" in body
     assert "encoder" in body
     assert isinstance(body["vocab_mismatch"], bool)
-    assert isinstance(body["reconstructed_vocab"], bool)
 
 
 def test_list_checkpoints_carries_encoder_and_vocab_fields_through(tmp_path):
@@ -873,6 +897,366 @@ def test_infer_with_variation_on_strokes_path_returns_400(tmp_path):
 
     assert res.status_code == 400
     assert "error" in res.get_json()
+
+
+# -- decode controls (beam_width / bidirectional) -------------------------
+
+
+def test_infer_honors_explicit_beam_width_and_echoes_it(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    res = client.post(
+        "/api/infer",
+        json={
+            "checkpoint_id": "good_run:best",
+            "source": "crohme_like",
+            "sample_id": "img_0.png",
+            "beam_width": 3,
+        },
+    )
+    body = res.get_json()
+
+    assert res.status_code == 200
+    assert body["beam_width"] == 3
+    assert body["bidirectional"] is False
+
+
+def test_infer_beam_width_5_includes_nbest(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    res = client.post(
+        "/api/infer",
+        json={
+            "checkpoint_id": "good_run:best",
+            "source": "crohme_like",
+            "sample_id": "img_0.png",
+            "beam_width": 5,
+        },
+    )
+    body = res.get_json()
+
+    assert res.status_code == 200
+    assert body["beam_width"] == 5
+    assert body["nbest"] is not None
+    assert len(body["nbest"]) == 5
+    for entry in body["nbest"]:
+        assert set(entry.keys()) == {"tokens", "latex", "logprob", "logprob_norm"}
+
+
+def test_infer_beam_width_1_omits_nbest(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    res = client.post(
+        "/api/infer",
+        json={
+            "checkpoint_id": "good_run:best",
+            "source": "crohme_like",
+            "sample_id": "img_0.png",
+            "beam_width": 1,
+        },
+    )
+    body = res.get_json()
+
+    assert res.status_code == 200
+    assert body["beam_width"] == 1
+    assert body["nbest"] is None
+
+
+def test_infer_bidirectional_against_vocab_without_sos_r2l_returns_400_not_500(tmp_path):
+    narrow_vocab, narrow_vocab_path = _vocab_without_sos_r2l(tmp_path)
+    config = _tiny_config()
+    config.data.vocab_path = str(narrow_vocab_path)
+
+    checkpoint_root = tmp_path / "checkpoints"
+    _write_checkpoint(checkpoint_root / "no_r2l_run", config, narrow_vocab)
+
+    app = create_app(
+        checkpoint_root=checkpoint_root,
+        sample_manifest=_write_manifest(tmp_path)["manifest_path"],
+        data_root=_write_manifest(tmp_path)["data_root"],
+        device="cpu",
+    )
+    app.config.update(TESTING=True)
+    client = app.test_client()
+
+    res = client.post(
+        "/api/infer",
+        json={
+            "checkpoint_id": "no_r2l_run:best",
+            "source": "crohme_like",
+            "sample_id": "img_0.png",
+            "bidirectional": True,
+        },
+    )
+
+    assert res.status_code == 400
+    assert "error" in res.get_json()
+
+
+@pytest.mark.parametrize("garbage", ["not_a_number", -5, 2.9, None])
+def test_infer_garbage_beam_width_is_coerced_not_500(tmp_path, garbage):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    res = client.post(
+        "/api/infer",
+        json={
+            "checkpoint_id": "good_run:best",
+            "source": "crohme_like",
+            "sample_id": "img_0.png",
+            "beam_width": garbage,
+        },
+    )
+    body = res.get_json()
+
+    assert res.status_code == 200
+    assert isinstance(body["beam_width"], int)
+    assert 1 <= body["beam_width"] <= 10
+
+
+def test_infer_beam_width_above_max_clamps_to_ten(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    res = client.post(
+        "/api/infer",
+        json={
+            "checkpoint_id": "good_run:best",
+            "source": "crohme_like",
+            "sample_id": "img_0.png",
+            "beam_width": 999,
+        },
+    )
+    body = res.get_json()
+
+    assert res.status_code == 200
+    assert body["beam_width"] == 10
+
+
+def test_checkpoints_metadata_carries_decode_default_fields(tmp_path):
+    app = _build_app(tmp_path, _vocab_path(tmp_path))
+    client = app.test_client()
+
+    res = client.get("/api/checkpoints")
+    body = res.get_json()
+
+    assert res.status_code == 200
+    by_id = {entry["id"]: entry["metadata"] for entry in body}
+    meta = by_id["good_run:best"]
+    assert meta["beam_width"] == 5
+    assert meta["bidirectional"] is False
+    assert meta["supports_bidirectional"] is True  # Vocab(...) always has <sos_r2l> today
+
+
+def test_decode_defaults_reads_bidirectional_from_stored_config(tmp_path):
+    vocab = _tiny_vocab()
+    vocab_path = tmp_path / "vocab.json"
+    vocab.save(vocab_path)
+
+    config = _tiny_config()
+    config.data.vocab_path = str(vocab_path)
+    config.train.bidirectional = True
+
+    checkpoint_root = tmp_path / "checkpoints"
+    _write_checkpoint(checkpoint_root / "bidir_run", config, vocab)
+
+    registry = ModelRegistry(checkpoint_root, data_root=tmp_path)
+    defaults = registry.decode_defaults("bidir_run:best")
+
+    assert defaults == {"beam_width": 5, "bidirectional": True, "supports_bidirectional": True}
+
+
+def test_decode_defaults_does_not_raise_for_missing_or_non_dict_config(tmp_path):
+    vocab = _tiny_vocab()
+    vocab_path = tmp_path / "vocab.json"
+    vocab.save(vocab_path)
+
+    config = _tiny_config()
+    config.data.vocab_path = str(vocab_path)
+
+    checkpoint_root = tmp_path / "checkpoints"
+    _write_checkpoint(checkpoint_root / "no_config_run", config, vocab)
+    blob_path = checkpoint_root / "no_config_run" / "best.pt"
+    blob = torch.load(blob_path, weights_only=False)
+    blob["config"] = None
+    torch.save(blob, blob_path)
+
+    _write_checkpoint(checkpoint_root / "weird_config_run", config, vocab)
+    weird_path = checkpoint_root / "weird_config_run" / "best.pt"
+    blob = torch.load(weird_path, weights_only=False)
+    blob["config"] = "not a dict"
+    torch.save(blob, weird_path)
+
+    registry = ModelRegistry(checkpoint_root, data_root=tmp_path)
+
+    for checkpoint_id in ("no_config_run:best", "weird_config_run:best"):
+        defaults = registry.decode_defaults(checkpoint_id)
+        assert defaults["bidirectional"] is False
+        assert defaults["beam_width"] == 5
+
+
+# -- bidirectional fusion card --------------------------------------------
+
+
+def _build_bidirectional_app(tmp_path):
+    """A checkpoint whose vocab has <sos_r2l> (Vocab(...) always does
+    today), so bidirectional=True is actually decodable -- shared by the
+    fusion tests below."""
+    config = _tiny_config()
+    vocab = _tiny_vocab()
+    vocab_path = tmp_path / "vocab.json"
+    vocab.save(vocab_path)
+    config.data.vocab_path = str(vocab_path)
+
+    checkpoint_root = tmp_path / "checkpoints"
+    _write_checkpoint(checkpoint_root / "good_run", config, vocab)
+
+    paths = _write_manifest(tmp_path)
+    app = create_app(
+        checkpoint_root=checkpoint_root,
+        sample_manifest=paths["manifest_path"],
+        data_root=paths["data_root"],
+        device="cpu",
+    )
+    app.config.update(TESTING=True)
+    return app
+
+
+def test_infer_bidirectional_includes_fusion_and_diff(tmp_path):
+    app = _build_bidirectional_app(tmp_path)
+    client = app.test_client()
+
+    res = client.post(
+        "/api/infer",
+        json={
+            "checkpoint_id": "good_run:best",
+            "source": "crohme_like",
+            "sample_id": "img_0.png",
+            "beam_width": 3,
+            "bidirectional": True,
+        },
+    )
+    body = res.get_json()
+
+    assert res.status_code == 200
+    assert body["bidirectional"] is True
+    fusion = body["fusion"]
+    assert fusion is not None
+    assert fusion["winner"] in {"l2r", "r2l"}
+    assert fusion["margin"] >= 0.0
+    for direction in ("l2r", "r2l"):
+        entry = fusion[direction]
+        assert set(entry.keys()) == {"tokens", "latex", "logprob", "length", "logprob_norm"}
+        assert entry["latex"] == " ".join(entry["tokens"])
+
+    # The winner's tokens must be exactly the top-level prediction (modulo
+    # the leading sos app.py's pred_tokens already drops).
+    assert fusion[fusion["winner"]]["tokens"] == body["tokens"]
+
+    # The inter-direction diff is well-formed, same op/shape contract as
+    # the pred-vs-reference diff.
+    assert isinstance(fusion["diff"], list)
+    for entry in fusion["diff"]:
+        assert len(entry) == 3
+        op, pred_idx, ref_idx = entry
+        assert op in {"equal", "sub", "ins", "del"}
+
+
+def test_infer_non_bidirectional_omits_fusion(tmp_path):
+    app = _build_bidirectional_app(tmp_path)
+    client = app.test_client()
+
+    res = client.post(
+        "/api/infer",
+        json={
+            "checkpoint_id": "good_run:best",
+            "source": "crohme_like",
+            "sample_id": "img_0.png",
+            "bidirectional": False,
+        },
+    )
+    body = res.get_json()
+
+    assert res.status_code == 200
+    assert body["bidirectional"] is False
+    assert body["fusion"] is None
+
+
+# -- backwards attention / direction toggle (Slice 7) ----------------------
+
+_DIRECTION_FIELDS = {"tokens", "topk", "cross_attn", "self_attn", "cross_attn_full", "self_attn_full"}
+
+
+def test_infer_bidirectional_includes_directions_with_six_fields_per_direction(tmp_path):
+    app = _build_bidirectional_app(tmp_path)
+    client = app.test_client()
+
+    res = client.post(
+        "/api/infer",
+        json={
+            "checkpoint_id": "good_run:best",
+            "source": "crohme_like",
+            "sample_id": "img_0.png",
+            "beam_width": 3,
+            "bidirectional": True,
+        },
+    )
+    body = res.get_json()
+
+    assert res.status_code == 200
+    directions = body["directions"]
+    assert directions is not None
+    assert set(directions.keys()) == {"l2r", "r2l"}
+
+    for direction_key, payload in directions.items():
+        assert set(payload.keys()) == _DIRECTION_FIELDS
+        num_tokens = len(payload["tokens"])
+        assert len(payload["topk"]) == num_tokens
+        assert len(payload["cross_attn"]) == num_tokens
+        assert len(payload["self_attn"]) == num_tokens
+        assert len(payload["cross_attn_full"]) == num_tokens
+        assert len(payload["self_attn_full"]) == num_tokens
+
+        # Each direction's reduced cross_attn/self_attn is consistent with
+        # its own *_full under the documented reduction (last layer, mean
+        # over heads) -- the same check
+        # test_infer_includes_full_attention_and_topk_consistent_with_reduced
+        # makes for the top-level fields, mirrored per direction.
+        num_layers = body["layers"]
+        last_layer = num_layers - 1
+        for i in range(num_tokens):
+            full_cross_cell = payload["cross_attn_full"][i][last_layer]
+            manual_mean = np.mean(np.array(full_cross_cell), axis=0)
+            reduced_cross_cell = np.array(payload["cross_attn"][i])
+            np.testing.assert_allclose(manual_mean, reduced_cross_cell, atol=2e-4)
+
+            full_self_cell = payload["self_attn_full"][i][last_layer]
+            manual_self_mean = np.mean(np.array(full_self_cell), axis=0)
+            reduced_self_cell = np.array(payload["self_attn"][i])
+            np.testing.assert_allclose(manual_self_mean, reduced_self_cell, atol=2e-4)
+
+
+def test_infer_non_bidirectional_omits_directions(tmp_path):
+    app = _build_bidirectional_app(tmp_path)
+    client = app.test_client()
+
+    res = client.post(
+        "/api/infer",
+        json={
+            "checkpoint_id": "good_run:best",
+            "source": "crohme_like",
+            "sample_id": "img_0.png",
+            "bidirectional": False,
+        },
+    )
+    body = res.get_json()
+
+    assert res.status_code == 200
+    assert body["bidirectional"] is False
+    assert body["directions"] is None
 
 
 def test_index_route_renders(tmp_path):

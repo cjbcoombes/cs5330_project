@@ -35,19 +35,22 @@
     .match-true { color: #1a7a1a; }
     .match-false { color: #a11616; }
     #error-box { color: #a11616; margin-top: 0.5rem; }
-    #vocab-warning-box {
+    /* Shared by #vocab-warning-box and #bidirectional-warning-box -- both
+       are a one-line severity-tinted banner near the prediction output, so
+       the two share this styling rather than each inventing its own. */
+    .warning-box {
       margin-top: 0.5rem;
       padding: 0.5rem 0.75rem;
       border-radius: 4px;
       font-size: 0.85rem;
       border: 1px solid transparent;
     }
-    #vocab-warning-box.vocab-warning-info {
+    .warning-box.vocab-warning-info {
       background: #fbf3e3;
       border-color: #e0c88a;
       color: #8a6d1f;
     }
-    #vocab-warning-box.vocab-warning-severe {
+    .warning-box.vocab-warning-severe {
       background: #fbd4d4;
       border-color: #e0a0a0;
       color: #a11616;
@@ -162,6 +165,112 @@
     }
     .draw-controls { display: flex; gap: 0.5rem; margin-top: 0.4rem; }
     #no-ref-hint { color: #888; font-style: italic; }
+
+    /* N-best panel: one row per beam candidate, sorted by score descending
+       (rank 0 is what generate_beam/generate would have returned). Rank 0
+       and any row matching the reference use separate highlight classes so
+       "winner" and "oracle" stay visually distinct -- the interesting case
+       is exactly when they're different rows. */
+    #nbest-panel { background: #f5f5f5; border-radius: 4px; padding: 0.75rem 1rem; }
+    #nbest-panel > h2 { margin-top: 0; }
+    .nbest-list { display: flex; flex-direction: column; gap: 0.5rem; }
+    .nbest-row {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      padding: 0.5rem 0.6rem;
+      border-radius: 4px;
+      background: #fff;
+      border: 1px solid #ddd;
+    }
+    .nbest-row-winner { border-color: #2b6cb0; box-shadow: inset 0 0 0 1px #2b6cb0; }
+    .nbest-row-reference {
+      background: #eaf7ea;
+      border-color: #1a7a1a;
+    }
+    .nbest-rank {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-weight: 700;
+      min-width: 1.4rem;
+      text-align: center;
+      color: #555;
+    }
+    .nbest-typeset { flex: 1; overflow-x: auto; font-size: 1rem; }
+    .nbest-scores {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.75rem;
+      color: #555;
+      text-align: right;
+      min-width: 9rem;
+    }
+    .nbest-badge {
+      font-size: 0.6rem;
+      font-weight: 700;
+      border-radius: 3px;
+      padding: 0 0.3rem;
+      margin-left: 0.3rem;
+      white-space: nowrap;
+    }
+    .nbest-badge-winner { border: 1px solid #2b6cb0; color: #2b6cb0; }
+    .nbest-badge-reference { border: 1px solid #1a7a1a; color: #1a7a1a; }
+
+    /* Bidirectional fusion card: one row per direction (L2R/R2L), the
+       winner highlighted the same way #nbest-panel highlights rank 0, plus
+       a "winning token strip" with agreement shading (derived from the
+       L2R-vs-R2L align_tokens diff, not naive index comparison -- see
+       app.js's renderFusionAgreementStrip) and the raw inter-direction
+       diff rendered through the same renderDiffTokens() the pred-vs-
+       reference diff above uses. */
+    #fusion-panel { background: #f5f5f5; border-radius: 4px; padding: 0.75rem 1rem; }
+    #fusion-panel > h2 { margin-top: 0; }
+    .fusion-rows { display: flex; flex-direction: column; gap: 0.5rem; margin-bottom: 0.75rem; }
+    .fusion-row {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      padding: 0.5rem 0.6rem;
+      border-radius: 4px;
+      background: #fff;
+      border: 1px solid #ddd;
+    }
+    .fusion-row-winner { border-color: #2b6cb0; box-shadow: inset 0 0 0 1px #2b6cb0; }
+    .fusion-row-label {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-weight: 700;
+      min-width: 2.6rem;
+      text-align: center;
+      color: #555;
+    }
+    .fusion-row-typeset { flex: 1; overflow-x: auto; font-size: 1rem; }
+    .fusion-row-scores {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.75rem;
+      color: #555;
+      text-align: right;
+      min-width: 11rem;
+      white-space: pre;
+    }
+    .fusion-badge-winner {
+      font-size: 0.6rem;
+      font-weight: 700;
+      border: 1px solid #2b6cb0;
+      color: #2b6cb0;
+      border-radius: 3px;
+      padding: 0 0.3rem;
+      margin-left: 0.3rem;
+      white-space: nowrap;
+    }
+    #fusion-margin { font-size: 0.8rem; color: #666; font-style: italic; margin-bottom: 0.75rem; }
+    .fusion-strip-section { margin-bottom: 0.75rem; }
+    .fusion-strip-section > label { font-size: 0.8rem; font-weight: 600; display: block; margin-bottom: 0.25rem; }
+    /* Agreement shading on the winning token strip: a corroborated token
+       (the losing direction aligned an equal token at that position) gets
+       a calm green; a disputed one (sub/ins/del against the loser) gets a
+       warm amber -- deliberately different hues from the pred-vs-reference
+       .tok-equal/.tok-sub/etc above, so the two diffs never look like the
+       same comparison. */
+    .fusion-tok-agree { background: #d4f7d4; }
+    .fusion-tok-disagree { background: #fde3c0; }
 
     .typeset-box {
       padding: 0.75rem 1rem;
@@ -285,11 +394,23 @@
 
   <div class="row">
     <button id="run-button" disabled>Run</button>
+    <div>
+      <label for="beam-width-input">Beam width</label>
+      <input type="number" id="beam-width-input" min="1" max="10" value="5" style="width: 4rem; padding: 0.3rem;">
+    </div>
+    <div>
+      <label>&nbsp;</label>
+      <label class="checkbox-label" for="bidirectional-checkbox">
+        <input type="checkbox" id="bidirectional-checkbox">
+        Bidirectional (L2R + R2L fusion)
+      </label>
+    </div>
     <span id="match-indicator"></span>
   </div>
 
   <div id="error-box"></div>
-  <div id="vocab-warning-box" hidden></div>
+  <div id="vocab-warning-box" class="warning-box" hidden></div>
+  <div id="bidirectional-warning-box" class="warning-box vocab-warning-info" hidden></div>
 
   <section>
     <label>Predicted LaTeX</label>
@@ -306,6 +427,25 @@
   <section>
     <label>Token diff (pred vs. reference)<span class="attn-hint">hover or click a token to inspect its attention</span></label>
     <div id="diff-box" class="diff-box"></div>
+  </section>
+
+  <section id="nbest-panel" hidden>
+    <h2>N-best<span class="attn-hint">the full beam, not just the winner -- rank 0 is what was decoded</span></h2>
+    <div id="nbest-list" class="nbest-list"></div>
+  </section>
+
+  <section id="fusion-panel" hidden>
+    <h2>Bidirectional fusion<span class="attn-hint">L2R and R2L decoded independently, fused by length-normalized log-likelihood</span></h2>
+    <div id="fusion-rows" class="fusion-rows"></div>
+    <div id="fusion-margin"></div>
+    <div class="fusion-strip-section">
+      <label>Winning direction, agreement-shaded<span class="attn-hint">green = the other direction agreed at the aligned position; amber = it didn't</span></label>
+      <div id="fusion-winner-strip" class="diff-box"></div>
+    </div>
+    <div class="fusion-strip-section">
+      <label>L2R vs. R2L diff</label>
+      <div id="fusion-diff-box" class="diff-box"></div>
+    </div>
   </section>
 
   <section>
@@ -325,6 +465,19 @@
           <input type="checkbox" id="show-all-heads-checkbox">
           Show all heads (cross-attention only, last layer)
         </label>
+      </div>
+      <!-- Only shown when the last /api/infer response carried `directions`
+           (bidirectional=True) -- toggles the cross-attention overlay,
+           self-attention strip, and top-k panel below between L2R and R2L,
+           re-rendering instantly from the already-fetched response (no
+           network call), same as the layer/head selects. Resets to the
+           winning direction on every new run (see app.js's runInference). -->
+      <div id="direction-toggle-container" hidden>
+        <label for="direction-select">Direction</label>
+        <select id="direction-select">
+          <option value="l2r">L2R</option>
+          <option value="r2l">R2L (native decode order -- index 0 is the rightmost token)</option>
+        </select>
       </div>
     </div>
   </section>
