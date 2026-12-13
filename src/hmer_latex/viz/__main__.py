@@ -32,7 +32,7 @@ def main() -> None:
     parser.add_argument(
         "--checkpoint-root",
         default=str(_REPO_ROOT / "checkpoints"),
-        help="Directory containing one subdirectory per run, each with a best.pt.",
+        help="Directory containing one subdirectory per run, each with a best.pt and/or last.pt.",
     )
     parser.add_argument(
         "--sample-root",

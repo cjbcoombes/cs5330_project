@@ -18,11 +18,12 @@ import torch
 
 from hmer_latex.eval import checkpoint_metadata, load_for_inference
 
-# The real checkpoints/ layout (see checkpoints/*/best.pt locally) always
-# names the file actually worth loading "best.pt" -- "last.pt" is the most
-# recent epoch, not necessarily the best one, and isn't what the viz tool
-# wants to show.
-_CHECKPOINT_FILENAME = "best.pt"
+# The real checkpoints/ layout (see checkpoints/*/{best,last}.pt locally)
+# names the checkpoint actually worth showing by default "best.pt" --
+# "last.pt" is the most recent epoch, not necessarily the best one. Both are
+# registered (as separate ids, see `__init__`) so the viz tool can compare
+# them; "best" is listed first in each run so it stays the natural default.
+_CHECKPOINT_VARIANTS = [("best", "best.pt"), ("last", "last.pt")]
 
 
 def _json_safe(value):
@@ -54,14 +55,15 @@ class ModelRegistry:
         self._entries: dict[str, dict] = {}
         if self.checkpoint_root.is_dir():
             for run_dir in sorted(self.checkpoint_root.iterdir()):
-                ckpt_path = run_dir / _CHECKPOINT_FILENAME
-                if not ckpt_path.is_file():
-                    continue
-                checkpoint_id = run_dir.name
-                self._entries[checkpoint_id] = {
-                    "path": ckpt_path,
-                    "metadata": _json_safe(checkpoint_metadata(ckpt_path)),
-                }
+                for variant, filename in _CHECKPOINT_VARIANTS:
+                    ckpt_path = run_dir / filename
+                    if not ckpt_path.is_file():
+                        continue
+                    checkpoint_id = f"{run_dir.name}:{variant}"
+                    self._entries[checkpoint_id] = {
+                        "path": ckpt_path,
+                        "metadata": _json_safe(checkpoint_metadata(ckpt_path)),
+                    }
 
         # Simple dict cache, no eviction -- fine for a handful of local
         # checkpoints at a time. An LRU-style eviction policy can be added

@@ -114,11 +114,11 @@ def test_list_checkpoints_reports_scanned_runs(tmp_path):
 
     assert res.status_code == 200
     ids = {entry["id"] for entry in body}
-    assert ids == {"good_run", "bad_run"}
+    assert ids == {"good_run:best", "bad_run:best"}
     by_id = {entry["id"]: entry for entry in body}
-    assert by_id["good_run"]["metadata"]["loadable"] is True
-    assert by_id["bad_run"]["metadata"]["loadable"] is False
-    assert by_id["bad_run"]["metadata"]["load_error"] is not None
+    assert by_id["good_run:best"]["metadata"]["loadable"] is True
+    assert by_id["bad_run:best"]["metadata"]["loadable"] is False
+    assert by_id["bad_run:best"]["metadata"]["load_error"] is not None
 
 
 def test_list_samples_reports_scanned_images(tmp_path):
@@ -143,7 +143,7 @@ def test_infer_happy_path_returns_well_formed_diff(tmp_path):
 
     res = client.post(
         "/api/infer",
-        json={"checkpoint_id": "good_run", "sample_id": "img_0.png"},
+        json={"checkpoint_id": "good_run:best", "sample_id": "img_0.png"},
     )
     body = res.get_json()
 
@@ -166,7 +166,7 @@ def test_infer_includes_attention_and_image_fields(tmp_path):
 
     res = client.post(
         "/api/infer",
-        json={"checkpoint_id": "good_run", "sample_id": "img_0.png"},
+        json={"checkpoint_id": "good_run:best", "sample_id": "img_0.png"},
     )
     body = res.get_json()
 
@@ -213,7 +213,7 @@ def test_infer_includes_full_attention_and_topk_consistent_with_reduced(tmp_path
 
     res = client.post(
         "/api/infer",
-        json={"checkpoint_id": "good_run", "sample_id": "img_0.png"},
+        json={"checkpoint_id": "good_run:best", "sample_id": "img_0.png"},
     )
     body = res.get_json()
 
@@ -275,7 +275,7 @@ def test_infer_with_unloadable_checkpoint_returns_4xx_not_500(tmp_path):
 
     res = client.post(
         "/api/infer",
-        json={"checkpoint_id": "bad_run", "sample_id": "img_0.png"},
+        json={"checkpoint_id": "bad_run:best", "sample_id": "img_0.png"},
     )
 
     assert 400 <= res.status_code < 500
@@ -306,7 +306,7 @@ def test_infer_with_strokes_returns_null_reference_fields(tmp_path):
     ]
     res = client.post(
         "/api/infer",
-        json={"checkpoint_id": "good_run", "strokes": strokes},
+        json={"checkpoint_id": "good_run:best", "strokes": strokes},
     )
     body = res.get_json()
 
@@ -335,7 +335,7 @@ def test_infer_with_both_sample_id_and_strokes_returns_4xx(tmp_path):
     res = client.post(
         "/api/infer",
         json={
-            "checkpoint_id": "good_run",
+            "checkpoint_id": "good_run:best",
             "sample_id": "img_0.png",
             "strokes": [[[0, 0], [1, 1]]],
         },
@@ -351,7 +351,7 @@ def test_infer_with_neither_sample_id_nor_strokes_returns_4xx(tmp_path):
 
     res = client.post(
         "/api/infer",
-        json={"checkpoint_id": "good_run"},
+        json={"checkpoint_id": "good_run:best"},
     )
 
     assert res.status_code == 400
@@ -364,7 +364,7 @@ def test_infer_with_empty_strokes_list_returns_4xx_not_500(tmp_path):
 
     res = client.post(
         "/api/infer",
-        json={"checkpoint_id": "good_run", "strokes": []},
+        json={"checkpoint_id": "good_run:best", "strokes": []},
     )
 
     assert res.status_code == 400
@@ -377,7 +377,7 @@ def test_infer_with_empty_stroke_returns_4xx_not_500(tmp_path):
 
     res = client.post(
         "/api/infer",
-        json={"checkpoint_id": "good_run", "strokes": [[]]},
+        json={"checkpoint_id": "good_run:best", "strokes": [[]]},
     )
 
     assert res.status_code == 400
@@ -390,7 +390,7 @@ def test_infer_with_malformed_point_returns_4xx_not_500(tmp_path):
 
     res = client.post(
         "/api/infer",
-        json={"checkpoint_id": "good_run", "strokes": [[[1, 2, 3]]]},
+        json={"checkpoint_id": "good_run:best", "strokes": [[[1, 2, 3]]]},
     )
 
     assert res.status_code == 400
@@ -403,7 +403,7 @@ def test_infer_includes_vocab_and_encoder_fields(tmp_path):
 
     res = client.post(
         "/api/infer",
-        json={"checkpoint_id": "good_run", "sample_id": "img_0.png"},
+        json={"checkpoint_id": "good_run:best", "sample_id": "img_0.png"},
     )
     body = res.get_json()
 
@@ -429,7 +429,7 @@ def test_list_checkpoints_carries_encoder_and_vocab_fields_through(tmp_path):
 
     assert res.status_code == 200
     by_id = {entry["id"]: entry for entry in body}
-    good_meta = by_id["good_run"]["metadata"]
+    good_meta = by_id["good_run:best"]["metadata"]
     # Whatever checkpoint_metadata currently reports for these keys (they
     # may be absent if running against a pre-contract eval.py, or present
     # with the contract's new keys) must round-trip through list_checkpoints
@@ -463,14 +463,14 @@ def test_list_checkpoints_tolerates_metadata_missing_new_keys(tmp_path, monkeypa
 
     assert res.status_code == 200
     by_id = {entry["id"]: entry for entry in body}
-    assert by_id["good_run"]["metadata"]["loadable"] is True
-    assert "encoder" not in by_id["good_run"]["metadata"]
+    assert by_id["good_run:best"]["metadata"]["loadable"] is True
+    assert "encoder" not in by_id["good_run:best"]["metadata"]
 
     # /api/infer must also degrade gracefully (registry.metadata(...).get(...))
     # when the encoder key is missing from scanned metadata.
     res = client.post(
         "/api/infer",
-        json={"checkpoint_id": "good_run", "sample_id": "img_0.png"},
+        json={"checkpoint_id": "good_run:best", "sample_id": "img_0.png"},
     )
     infer_body = res.get_json()
     assert res.status_code == 200
@@ -483,7 +483,7 @@ def test_infer_with_unknown_sample_id_returns_4xx(tmp_path):
 
     res = client.post(
         "/api/infer",
-        json={"checkpoint_id": "good_run", "sample_id": "does_not_exist.png"},
+        json={"checkpoint_id": "good_run:best", "sample_id": "does_not_exist.png"},
     )
 
     assert 400 <= res.status_code < 500
