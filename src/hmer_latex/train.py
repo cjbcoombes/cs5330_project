@@ -1,9 +1,9 @@
 """Training entry point.
 
 Usage:
-    uv run python -m hmer_latex.train --preset densenet_small
-    uv run python -m hmer_latex.train --preset simple_mvp \
-        --set data.train_dir=data/processed/crohme_tiny data.augment=false
+    uv run python -m hmer_latex.train --preset bttr_run1
+    uv run python -m hmer_latex.train --preset xfer2_pre_plain \
+        --set train.seed=0 train.run_name=xfer2_pre_plain_s0
 
 Logs scalars to TensorBoard under `{train.log_dir}/{train.run_name}`:
 

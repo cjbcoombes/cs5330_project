@@ -1,5 +1,7 @@
 # hmer-latex
 
+**for professor: see [`PROFESSOR_START_HERE.md`](PROFESSOR_START_HERE.md).**
+
 Handwritten Mathematical Expression Recognition -> LaTeX, with a focus on
 extending performance from clean CROHME-style input to photographed
 handwriting (HME100K). See `project_proposal.pdf` for the full writeup.
@@ -61,7 +63,7 @@ pipeline.
 
 ```bash
 uv run python scripts/prepare_data.py              # render data, ~15s
-uv run python -m hmer_latex.train --preset densenet_small
+uv run python -m hmer_latex.train --preset bttr_run1
 uv run tensorboard --logdir runs
 ```
 
@@ -75,22 +77,22 @@ it):
 from hmer_latex.data.loaders import test_loader
 from hmer_latex.eval import evaluate, format_metrics, load_for_inference
 
-model, vocab, config = load_for_inference("checkpoints/densenet_small/best.pt", device)
+model, vocab, config = load_for_inference("checkpoints/bttr_run1_scratch3_12368262/last.pt", device)
 metrics, samples = evaluate(model, test_loader(config, vocab), vocab, device)
 print(format_metrics(metrics))
 ```
 
-Three presets, each overridable field by field:
+Presets, each overridable field by field:
 
 | preset | for |
 |---|---|
-| `simple_mvp` | the Phase 1a model: SimpleCNN + a 1-layer/1-head decoder. Fast enough to debug the loop on |
-| `densenet_small` | default. DenseNet (growth 16, 8 layers/block) + 3-layer decoder at `d_model=128`. Sized for MPS |
-| `densenet_bttr` | BTTR's own configuration (growth 24, 16 layers/block, `d_model=256`, 8 heads). For CUDA |
+| `bttr_run1` | BTTR-sized DenseNet encoder + transformer decoder (growth 24, 16 layers/block, `d_model=256`, 8 heads), trained on CROHME only |
+| `xfer2_pre_plain` / `xfer2_pre_small` | CROHME pretrain for the HME100K transfer experiment, at augmentation level "none"/"small" (see `data/variations.py`) |
+| `xfer2_ft_scratch` / `xfer2_ft_plain` / `xfer2_ft_small` | HME100K finetune, from-scratch or initialized from the matching `xfer2_pre_*` checkpoint |
 
 ```bash
-uv run python -m hmer_latex.train --preset simple_mvp \
-    --set data.train_dir=data/processed/crohme_tiny data.augment=false train.epochs=500
+uv run python -m hmer_latex.train --preset bttr_run1 \
+    --set model.encoder=row_lstm train.run_name=row_lstm_run1
 ```
 
 Any `section.field` works, so a run is fully described by its command line.

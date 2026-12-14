@@ -231,12 +231,9 @@ class ModelRegistry:
         `bidirectional` is read defensively out of the checkpoint's *stored*
         config (`config.train.bidirectional`), chained `.get()`s in the same
         style `checkpoint_metadata` already uses for `encoder` -- never from
-        the run name. This matters concretely: every `xfer_pre_*`/`xfer_ft_*`
-        run name suggests bidirectional training but is actually trained
-        `bidirectional=False`; the genuinely bidirectional runs are
-        `xfer2_pre_*`, `bttr_run2_12626306`, and the `zz_timing_*` smoke
-        runs. A missing or non-dict config degrades to False, matching
-        `train.py`'s own default.
+        the run name, since a run's name is not a reliable guide to how it
+        was actually trained. A missing or non-dict config degrades to
+        False, matching `train.py`'s own default.
         """
         config = metadata.get("config")
         train_cfg = config.get("train") if isinstance(config, dict) else None
